@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+websockets
+smbus2
+# On the Pi, opencv and picamera2 come from apt (python3-opencv, python3-picamera2);
+# see scripts/setup_pi.sh. On a PC for development: pip install opencv-python-headless

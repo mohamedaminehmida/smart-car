@@ -1,0 +1,15 @@
+# Optional: start the console at boot.
+#   sudo cp scripts/g7-car.service /etc/systemd/system/   (edit User and paths first)
+#   sudo systemctl enable --now g7-car
+[Unit]
+Description=G7 Smart Car Console
+After=network.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/Projet-S5-G7/pi
+ExecStart=/home/pi/Projet-S5-G7/pi/.venv/bin/python server.py
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

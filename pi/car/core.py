@@ -1,0 +1,721 @@
+"""Car brain: vision thread, 50 Hz control loop, safety rules and UI message handling."""
+import os
+import threading
+import time
+from collections import deque
+
+import cv2
+
+from .camera import CameraSource
+from .config import Config, params_for_ui
+from .controller import AutoOutput, PathFollower, SteeringController, clamp, line_length
+from .drive import apply_balance, lift_stall, mix_differential
+from .kart import KartMode
+from .lights import COLORS, USER_MODES, Lights
+from .perception import Perception
+from .ranging import ObstacleView, SonicSensor, fuse, sonic_coverage_m, speed_limit
+from .sound import SONGS, Sound
+from .tracker import LineTracker, TrackResult
+
+VIEWS = ("raw", "overlay", "mask", "pipeline")
+LINK_TIMEOUT_S = 0.8      # no message from the UI for this long = link lost
+DRIVE_TIMEOUT_S = 0.4     # manual command older than this counts as released
+RESULT_MAX_AGE_S = 0.5    # a vision result older than this is not trusted
+REC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "recordings")
+REC_MAX_S = 600           # a recording stops by itself after 10 minutes (SD card space)
+REC_FPS = 10
+OBSTACLE_EVERY = 3        # camera obstacle detection on one frame out of N (CPU on the Pi)
+CLEAR_S = 1.0             # an obstacle must be gone this long before the autopilot drives on
+LOOK_SETTLE_S, LOOK_S = 0.35, 0.8   # head-mounted sensor: raise the head, wait, measure, look down again
+LOOK_FREE_M = 0.5         # ... nothing nearer than this straight ahead: the camera saw something flat
+IGNORE_FLAT_S = 4.0       # then camera obstacles are ignored for this long (time to drive past it)
+CAM_SLEW_DEG_S = 240.0
+READY_OFFSET_M = 0.15     # to start the autopilot the line must be under the car, within this distance of its axis ...
+READY_ANGLE_DEG = 50      # ... roughly along it ...
+READY_LINE_M = 0.20       # ... at least this long ...
+READY_STEADY_S = 0.4      # ... and seen like that without a break for this long
+
+
+def _num(msg, key, default=0.0):
+    try:
+        return float(msg.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+class Vision(threading.Thread):
+    def __init__(self, camera, cfg):
+        super().__init__(daemon=True, name="vision")
+        self.camera, self.cfg = camera, cfg
+        self.perception = Perception(cfg)
+        self.result = TrackResult()
+        self.frame = None
+        self.fps = 0.0
+        self.proc_ms = 0.0
+        self.latency_ms = 0.0
+        self._subs = {v: 0 for v in VIEWS}
+        self._jpegs = {v: (None, -1) for v in VIEWS}
+        self._lock = threading.Lock()
+        self._alive = True
+        self._rec = None          # (cv2.VideoWriter, path, start time, frames, last write time)
+
+    # -- recording the raw camera (training data for tools/tape_label.py) -------------------------------
+    def start_recording(self, folder=REC_DIR):
+        if self._rec is not None:
+            return self._rec[1]
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, time.strftime("rec-%Y%m%d-%H%M%S.mp4"))
+        self._rec = [None, path, time.time(), 0, 0.0]
+        return path
+
+    def stop_recording(self):
+        rec, self._rec = self._rec, None
+        if rec is not None and rec[0] is not None:
+            rec[0].release()
+        return rec
+
+    def recording(self):
+        r = self._rec
+        return None if r is None else {"file": os.path.basename(r[1]), "secs": round(time.time() - r[2]),
+                                       "frames": r[3]}
+
+    def _record(self, frame, now):
+        rec = self._rec
+        if rec is None or now - rec[4] < 1.0 / REC_FPS - 1e-3:
+            return
+        if now - rec[2] > REC_MAX_S:
+            self.stop_recording()
+            return
+        try:
+            if rec[0] is None:
+                h, w = frame.shape[:2]
+                rec[0] = cv2.VideoWriter(rec[1], cv2.VideoWriter_fourcc(*"mp4v"), REC_FPS, (w, h))
+            rec[0].write(frame)
+            rec[3] += 1
+            rec[4] = now
+        except cv2.error as e:     # a full SD card must not kill the vision thread
+            print("record error:", repr(e))
+            self._rec = None
+
+    def subscribe(self, view, delta):
+        with self._lock:
+            self._subs[view] = max(0, self._subs[view] + delta)
+
+    def jpeg(self, view):
+        return self._jpegs[view]
+
+    def stop(self):
+        self._alive = False
+
+    def run(self):
+        last_id, last_t = -1, time.time()
+        while self._alive:
+            got = self.camera.wait_frame(last_id, 0.5)
+            if got is None:
+                continue
+            frame, ts, last_id = got
+            t0 = time.time()
+            try:
+                res = self.perception.process(frame, ts, last_id)
+            except Exception as e:  # a detector bug must not freeze the video: report "no line"
+                print("vision error:", repr(e))
+                res = TrackResult(ts=ts, frame_id=last_id, reason="vision error")
+            if self.cfg["obstacle_camera"]:
+                try:
+                    if last_id % OBSTACLE_EVERY == 0:
+                        self.perception.obstacles(frame, res, t0)
+                    else:                                  # in between: keep the last camera obstacle
+                        res.obstacle = self.result.obstacle
+                        res.debug["obstacles"] = self.result.debug.get("obstacles")
+                except Exception as e:
+                    print("obstacle error:", repr(e))
+            self.result, self.frame = res, frame
+            self._record(frame, t0)
+            for view in VIEWS:
+                if self._subs[view]:
+                    self._encode(view, frame, res, last_id)
+            now = time.time()
+            self.proc_ms = 0.9 * self.proc_ms + 0.1 * (now - t0) * 1000
+            self.latency_ms = 0.9 * self.latency_ms + 0.1 * (now - ts) * 1000
+            self.fps = 0.9 * self.fps + 0.1 / max(now - last_t, 1e-3)
+            last_t = now
+
+    def _encode(self, view, frame, res, fid):
+        try:
+            img = self.perception.render(view, frame, res)
+        except Exception as e:  # e.g. a view of a frame that had no detection
+            print("render error:", view, repr(e))
+            img = frame
+        try:
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 78])
+        except cv2.error as e:   # a frame that cannot be encoded must never kill the vision thread
+            print("encode error:", view, repr(e))
+            return
+        if ok:
+            self._jpegs[view] = (buf.tobytes(), fid)
+
+
+class CarCore:
+    def __init__(self, config_path, hardware, camera_kind="auto"):
+        self.cfg = Config(config_path)
+        self.hw = hardware
+        self.camera = CameraSource(self.cfg, camera_kind)
+        self.vision = Vision(self.camera, self.cfg)
+        self.sound = Sound(hardware)
+        self.lights = Lights(hardware)
+        self.kart = KartMode(self.sound, self.lights)
+        self.ctrl = SteeringController()   # "simple" detector
+        self.pilot = PathFollower()        # metric detectors: "tape" (default) and "birdseye"
+        self.plan = {}
+        self.sonic = SonicSensor(hardware, self.cfg)
+        self.obstacle = ObstacleView()
+        self.blocked = False      # autopilot waiting in front of an obstacle
+        self._clear_since = None
+        self._look = None         # head raised to check a camera-only obstacle with the sensor
+        self._ignore_cam_until = 0.0
+        self._checked_until = 0.0     # a camera obstacle confirmed by the sensor is not checked again before
+
+        self.mode = "manual"
+        self.estop = False
+        self.link_ok = False
+        self.clients = []
+        self.driver = None
+        self._client_seq = 0
+        self.last_client = 0.0
+        self._link_was_ok = False
+
+        self.drive = {"throttle": 0.0, "steer": 0.0, "nitro": False, "diff": False, "ts": 0.0}
+        self.speed = 0.0          # signed percent actually applied
+        self.wheels = (0.0, 0.0)  # left / right wheel percent actually commanded
+        self.steer = 0.0          # -1..1 actually applied
+        self.nitro_active = False
+        self.diff_active = False   # hold-to-drift: differential steering on top of the servo
+        self.line_usable = False   # the pilot would accept the current detection
+        self.line_ready = False    # a steady, centred line: the autopilot may start
+        self._ready_since = None
+        self.auto_state = "idle"
+
+        self.pan_t = self.pan = float(self.cfg["cam_center_pan"])
+        self.tilt_t = self.tilt = float(self.cfg["cam_center_tilt"])
+        self.cam_vel = (0.0, 0.0, 0.0)  # dpan/s, dtilt/s, time received
+
+        self.events = deque(maxlen=30)
+        self._event_id = 0
+        self._alive = True
+        self._thread = threading.Thread(target=self._control_loop, daemon=True, name="control")
+
+    # -- lifecycle ---------------------------------------------------------
+    def start(self):
+        self.camera.start()
+        self.vision.start()
+        self.sonic.start()
+        self._thread.start()
+        self.sound.sfx("startup")
+
+    def shutdown(self):
+        self._alive = False
+        self.kart.stop()
+        self._thread.join(timeout=1)
+        self.vision.stop()
+        self.sonic.stop()
+        self.vision.stop_recording()
+        self.camera.stop()
+        self.sound.close()
+        self.lights.close()
+        self.cfg.save()
+        self.hw.close()
+
+    # -- clients -----------------------------------------------------------
+    # Only the newest console may drive; older tabs just watch (E-stop works from any).
+    def client_connected(self):
+        self._client_seq += 1
+        cid = self._client_seq
+        self.clients.append(cid)
+        self.driver = cid
+        self.last_client = time.time()
+        self.sound.sfx("connect", interrupt=False)
+        return cid
+
+    def client_disconnected(self, cid):
+        if cid in self.clients:
+            self.clients.remove(cid)
+        if cid == self.driver:
+            self.driver = self.clients[-1] if self.clients else None
+            self._link_lost()
+            self.last_client = time.time() if self.driver else 0.0
+
+    def _link_lost(self):
+        self.kart.stop()
+        moving = self.mode == "auto" or abs(self.speed) > 1
+        self.mode = "manual"
+        self.drive = {"throttle": 0.0, "steer": 0.0, "nitro": False, "diff": False, "ts": 0.0}
+        self.speed = 0.0
+        self.hw.stop()
+        if moving:
+            self.sound.sfx("link_lost")
+            self._event("link", "Connection lost - car stopped.", "danger", rumble=True)
+
+    # -- events ------------------------------------------------------------
+    def _event(self, kind, text, level="info", rumble=False):
+        self._event_id += 1
+        self.events.append({"id": self._event_id, "kind": kind, "text": text,
+                            "level": level, "rumble": rumble})
+
+    # -- UI messages ---------------------------------------------------------
+    def handle(self, msg, cid=None):
+        t = msg.get("t")
+        if t == "estop":
+            self.emergency_stop("Emergency stop")
+            return
+        if cid != self.driver:
+            return
+        self.last_client = time.time()
+        if t == "hb":
+            return
+        if t == "drive":
+            self.drive = {"throttle": clamp(_num(msg, "throttle"), -1, 1),
+                          "steer": clamp(_num(msg, "steer"), -1, 1),
+                          "nitro": bool(msg.get("nitro")), "diff": bool(msg.get("diff")), "ts": time.time()}
+        elif t == "reset":
+            if self.estop:
+                self.estop = False
+                self.sound.sfx("reset")
+                self._event("reset", "Re-armed. Autopilot is off.")
+        elif t == "autopilot":
+            self.set_autopilot(bool(msg.get("on")))
+        elif t == "cam":
+            self.pan_t = _num(msg, "pan", self.pan_t)
+            self.tilt_t = _num(msg, "tilt", self.tilt_t)
+            self._clamp_cam()
+        elif t == "cam_rate":
+            self.cam_vel = (_num(msg, "dpan"), _num(msg, "dtilt"), time.time())
+        elif t == "cam_preset":
+            name = msg.get("name")
+            if name == "center":
+                self.pan_t, self.tilt_t = float(self.cfg["cam_center_pan"]), float(self.cfg["cam_center_tilt"])
+            elif name == "line":
+                self.pan_t, self.tilt_t = float(self.cfg["line_pan"]), float(self.cfg["line_tilt"])
+            self._clamp_cam()
+        elif t == "cam_set_center":
+            self.cfg.set("cam_center_pan", self.pan_t)
+            self.cfg.set("cam_center_tilt", self.tilt_t)
+            self._event("saved", "Current camera position is now the centre.")
+        elif t == "calibrate_pitch":
+            dist, v = _num(msg, "distance_cm"), _num(msg, "v", -1.0)
+            if not (5.0 <= dist <= 150.0 and 0.0 <= v <= 1.0):
+                self._event("blocked", "Enter the tape distance (5-150 cm) and click on the tape.", "warn")
+            else:
+                pitch = self.vision.perception.calibrate_pitch(v, dist / 100.0)
+                self.cfg.set("cam_pitch_deg", pitch)
+                self.cfg.set("cam_calib_tilt", self.tilt_t)
+                self.cfg.set("cam_calibrated", True)
+                self._event("saved", f"Camera angle calibrated: {pitch:.1f} deg below horizontal.")
+        elif t == "ring_marks":
+            try:
+                self.vision.perception.marks = [float(d) / 100.0 for d in msg.get("d_cm", [])][:2]
+            except (TypeError, ValueError):
+                self.vision.perception.marks = []
+        elif t == "calibrate_geometry":
+            try:
+                marks = [(float(m["v"]), float(m["d_cm"]) / 100.0) for m in msg.get("marks", [])]
+            except (KeyError, TypeError, ValueError):
+                marks = []
+            solved = self.vision.perception.calibrate_geometry(marks) if len(marks) == 2 else None
+            if solved is None:
+                self._event("blocked", "Could not solve the camera geometry: check the lens height, the two distances, and "
+                            "that you clicked the nearer strip lower in the image than the farther one.", "warn")
+            else:
+                pitch, fov = solved
+                self.cfg.set("cam_pitch_deg", pitch)
+                self.cfg.set("cam_hfov_deg", fov)
+                self.cfg.set("cam_calib_tilt", self.tilt_t)
+                self.cfg.set("cam_calibrated", True)
+                self._event("saved", f"Camera calibrated: tilt {pitch:.1f} deg, field of view {fov:.0f} deg.")
+        elif t == "record":
+            if msg.get("on"):
+                path = self.vision.start_recording()
+                self._event("rec", f"Recording the camera to recordings/{os.path.basename(path)} "
+                                   f"(for training the tape detector, see tools/README).")
+            else:
+                rec = self.vision.stop_recording()
+                if rec is not None:
+                    self._event("rec", f"Recording saved: recordings/{os.path.basename(rec[1])}, {rec[3]} frames.")
+        elif t == "calibrate_tape" and self.cfg["vision_mode"] == "tape":
+            # tape detector: forget the remembered tape colour and learn it again from what is under the camera now
+            self.vision.perception.relearn_tape_colour()
+            self._event("saved", "Learning the tape colour: keep the tape in view for a second.")
+        elif t == "calibrate_tape":
+            blur = self.vision.result.debug.get("blur")
+            levels = None if blur is None else LineTracker.suggest_levels(blur)
+            if self.cfg["vision_mode"] != "simple":
+                self._event("blocked", "Learn tape is for the 'simple' and 'tape' detectors; the bird's-eye detector needs no learning.", "warn")
+            elif levels is None:
+                self._event("blocked", "Put the tape under the centre of the camera view, then try again.", "warn")
+            else:
+                lo, hi, med = levels
+                self.cfg.set("thr_mode", "manual")
+                self.cfg.set("thr_value", lo)
+                self.cfg.set("thr_max", hi)
+                self._event("saved", f"Tape learned: brightness {med} (accepting {lo}-{hi}).")
+        elif t == "cam_save_line":
+            self.cfg.set("line_pan", self.pan_t)
+            self.cfg.set("line_tilt", self.tilt_t)
+            self._event("saved", "Line-view camera position saved.")
+        elif t == "set":
+            self.cfg.set(msg.get("key"), msg.get("value"))
+        elif t == "cfg_reset":
+            self.cfg.reset()
+            self._event("saved", "Settings reset to defaults.")
+        elif t == "kart":
+            self.set_kart(bool(msg.get("on")))
+        elif t == "song":
+            if not self.estop:
+                kart = self.kart.active     # in kart mode a chosen song loops and follows the car's speed
+                self.sound.song(msg.get("name"), loop=kart, dynamic=kart)
+        elif t == "sfx":
+            if msg.get("name") in ("horn", "nitro") and not self.estop:
+                self.sound.sfx(msg["name"], interrupt=msg["name"] == "horn")
+        elif t == "music_stop":
+            self.sound.stop()
+        elif t == "led":
+            mode, color = msg.get("mode"), msg.get("color")
+            self.lights.set_mode(mode if mode in USER_MODES else None, color if color in COLORS else None)
+
+    def set_kart(self, on):
+        if on and not self.kart.active:
+            if self.estop or not self.link_ok:
+                self._event("blocked", "Re-arm the car first (R), then switch kart mode on.", "warn")
+                return
+            self.kart.start(time.time())
+            self._event("kart", "Kart mode on - get ready!")
+        elif not on and self.kart.active:
+            self.kart.stop()
+            self.sound.sfx("kart_off")
+            self._event("kart", "Kart mode off.")
+
+    def emergency_stop(self, text="Emergency stop"):
+        if self.estop:
+            return
+        self.kart.stop()                      # the stop siren is the only sound now
+        self.estop = True
+        self.mode = "manual"
+        self.speed = 0.0
+        self.hw.stop()
+        self.sound.sfx("estop")
+        self._event("estop", text, "danger", rumble=True)
+
+    def _watch_line(self, now):
+        """Is there a line the autopilot could follow? Used to refuse to start it blind, and for the UI."""
+        r, cfg = self.vision.result, self.cfg
+        fresh = r.frame_id >= 0 and now - r.ts < RESULT_MAX_AGE_S
+        long_enough = (not r.metric) or line_length(r) >= float(cfg["min_line_cm"]) / 100.0
+        self.line_usable = bool(fresh and r.found and r.conf >= float(cfg["min_conf"]) and long_enough)
+        offset = r.offset_m if r.metric else r.err * 0.15
+        length = line_length(r) if r.metric else 1.0
+        centred = (self.line_usable and abs(offset) <= READY_OFFSET_M and abs(r.heading_deg) <= READY_ANGLE_DEG
+                   and length >= READY_LINE_M)
+        if not centred:
+            self._ready_since = None
+        elif self._ready_since is None:
+            self._ready_since = now
+        self.line_ready = self._ready_since is not None and now - self._ready_since >= READY_STEADY_S
+
+    def set_autopilot(self, on):
+        if on and self.mode != "auto":
+            if self.estop:
+                self._event("blocked", "Reset the emergency stop first.", "warn")
+                return
+            if not self.line_ready:
+                self._event("blocked", "No steady line under the car yet. Put the car on the tape, pointing along it, "
+                            "and wait for \"Ready\".", "warn")
+                self.sound.sfx("line_lost", interrupt=False)
+                return
+            self.ctrl.reset()
+            self.pilot.reset()
+            self.mode = "auto"
+            self.sound.sfx("autopilot_on")
+            self._event("auto", "Autopilot engaged.")
+        elif not on and self.mode == "auto":
+            self.mode = "manual"
+            self.sound.sfx("autopilot_off")
+            self._event("auto", "Autopilot off.")
+
+    def _clamp_cam(self):
+        c = self.cfg
+        self.pan_t = clamp(self.pan_t, c["cam_pan_min"], c["cam_pan_max"])
+        self.tilt_t = clamp(self.tilt_t, c["cam_tilt_min"], c["cam_tilt_max"])
+
+    # -- control loop --------------------------------------------------------
+    def _control_loop(self):
+        last = time.time()
+        last_save = 0.0
+        if self.cfg["steer_mode"] == "servo":
+            self.hw.steer(90)
+        self.hw.camera(self.pan, self.tilt)
+        while self._alive:
+            now = time.time()
+            dt = min(now - last, 0.1)
+            last = now
+            try:
+                self._tick(now, dt)
+            except Exception as e:  # never let a bug leave the motors running
+                print("control error:", repr(e))
+                self.hw.stop()
+            if self.cfg.dirty and now - last_save > 1.0:
+                self.cfg.save()
+                last_save = now
+            time.sleep(max(0.0, 0.02 - (time.time() - now)))
+
+    def _tick(self, now, dt):
+        cfg = self.cfg
+        self.link_ok = now - self.last_client < LINK_TIMEOUT_S
+        if self._link_was_ok and not self.link_ok:
+            self._link_lost()  # UI went silent (frozen tab, Wi-Fi drop)
+        self._link_was_ok = self.link_ok
+
+        target, nitro, diff = 0.0, False, False
+        steer_cmd = 0.0
+        self.auto_state = "idle"
+        self.plan = {}
+
+        if self.estop or not self.link_ok:
+            self.steer = 0.0
+        elif self.mode == "auto":
+            res = self.vision.result
+            fresh = res if now - res.ts < RESULT_MAX_AGE_S and res.frame_id >= 0 else None
+            nitro = bool(self.drive["nitro"]) and now - self.drive["ts"] < DRIVE_TIMEOUT_S
+            # The metric detectors (tape, birdseye) drive with the path follower; only "simple" uses the PID.
+            # (Before: only "birdseye" got the path follower, so the default "tape" detector ran the old PID,
+            # without speed plan, line memory or latency compensation.)
+            pilot = self.ctrl if cfg["vision_mode"] == "simple" else self.pilot
+            if self._look is None:
+                self._watch_obstacles(now, fresh)
+            else:
+                self._look_step(now)
+            # while the head is raised the camera does not see the line: wait, steering kept
+            out = pilot.update(fresh, cfg, now, dt, nitro) if self._look is None else \
+                AutoOutput(self.steer, 0.0, "checking", plan={})
+            self.auto_state = out.state
+            self.plan = out.plan
+            if self._look is not None:
+                self.auto_state = "checking"
+            elif self.blocked and not out.stop:
+                out.speed, out.state = 0.0, "blocked"     # wait in front of the obstacle (steering kept)
+                self.auto_state = "blocked"
+                if self.plan:
+                    d = self.obstacle.distance_m
+                    self.plan["limit"] = "obstacle gone, starting" if d is None else f"obstacle {d * 100:.0f} cm (waiting)"
+            if out.stop:
+                self.mode = "manual"
+                if out.state == "end":
+                    if self.kart.active:
+                        self.kart.on_autopilot_end(now, "end")     # finish fanfare + chequered flag
+                    else:
+                        self.sound.sfx("autopilot_off")
+                    self._event("end", "End of the line reached - autopilot stopped.")
+                else:
+                    self.sound.sfx("line_lost")                    # the kart theme turns it into a spin-out
+                    self.kart.on_autopilot_end(now, "lost")
+                    self._event("lost", "Line lost - autopilot stopped.", "danger", rumble=True)
+            else:
+                target, steer_cmd = out.speed, out.steer
+                self.steer = steer_cmd
+        else:
+            fresh = now - self.drive["ts"] < DRIVE_TIMEOUT_S
+            th = self.drive["throttle"] if fresh else 0.0
+            st = self.drive["steer"] if fresh else 0.0
+            nitro = fresh and bool(self.drive["nitro"]) and abs(th) > 0.1
+            diff = fresh and bool(self.drive["diff"])
+            target = (100.0 if th > 0 else -100.0) if nitro else th * float(cfg["manual_speed"])
+            step = float(cfg["steer_slew"]) * dt
+            self.steer += clamp(st - self.steer, -step, step)
+            steer_cmd = self.steer
+
+        if nitro and not self.nitro_active:
+            self.sound.sfx("nitro", interrupt=False)
+        self.nitro_active = nitro
+        self.diff_active = diff
+
+        if self.mode != "auto":
+            self.obstacle = self._obstacle_view(now, self.vision.result)
+            self.blocked, self._clear_since = False, None
+            self.pilot.v_limit = None
+        self._watch_line(now)
+        self._apply_motion(target, steer_cmd, dt, nitro, diff)
+        self.pilot.observe(now, dt, cfg, self.wheels[0], self.wheels[1], self.steer)   # dead-reckoning history
+        self.kart.update(now, abs(self.speed), nitro, diff)
+        self._apply_camera(now, dt)
+        self._update_lights(nitro)
+
+    # -- obstacles ---------------------------------------------------------------
+    def _obstacle_view(self, now, res):
+        cfg = self.cfg
+        sonic = self.sonic.reading_cm(now) if cfg["sonic_enabled"] else None
+        working = bool(cfg["sonic_enabled"]) and self.sonic.working(now)
+        coverage = sonic_coverage_m(cfg, self.tilt, self.pan) if cfg["sonic_enabled"] else 0.0
+        cam = res.obstacle if (res is not None and cfg["obstacle_camera"] and now >= self._ignore_cam_until
+                               and now - res.ts < RESULT_MAX_AGE_S) else None
+        return fuse(sonic, working, coverage, cam)
+
+    def _watch_obstacles(self, now, res):
+        """Speed limit for the pilot from the nearest obstacle, and the wait-in-front-of-it state."""
+        cfg = self.cfg
+        view = self.obstacle = self._obstacle_view(now, res)
+        stop_m = float(cfg["obstacle_stop_cm"]) / 100.0
+        limit = speed_limit(view, stop_m, float(cfg["auto_decel"]))
+        self.pilot.v_limit = limit
+        self.pilot.limit_reason = "" if limit is None else f"obstacle {view.distance_m * 100:.0f} cm ({view.source})"
+        close = view.distance_m is not None and view.confirmed and view.distance_m <= stop_m + 0.02
+        if close and view.source == "camera" and now >= self._checked_until and cfg["sonic_enabled"] \
+                and cfg["sonic_mount"] == "head" and self.sonic.working(now):
+            # Only the camera sees it and the sensor looks at the floor: raise the head and let the sensor check.
+            self._look = {"t0": now, "pan": self.pan_t, "tilt": self.tilt_t, "d": view.distance_m}
+            self.pan_t, self.tilt_t = float(cfg["cam_center_pan"]), float(cfg["cam_center_tilt"])
+            self._clamp_cam()
+            self._event("obstacle", f"Camera sees something {view.distance_m * 100:.0f} cm ahead: "
+                                    f"raising the head to check with the distance sensor.")
+        if close:
+            if not self.blocked:
+                self.blocked = True
+                self.sound.sfx("horn", interrupt=False)
+                self._event("obstacle", f"Obstacle {view.distance_m * 100:.0f} cm ahead ({view.source}): "
+                                        f"waiting for it to go.", "warn")
+            self._clear_since = None
+        elif self.blocked:
+            if self._clear_since is None:
+                self._clear_since = now
+            elif now - self._clear_since >= CLEAR_S:
+                self.blocked, self._clear_since = False, None
+                self._event("obstacle", "Way clear: driving on.")
+
+    def _look_step(self, now):
+        """Head raised: after it settles, the sensor measures straight ahead. Returns True when finished."""
+        look = self._look
+        if now - look["t0"] < LOOK_S:
+            if now - look["t0"] < LOOK_SETTLE_S:
+                self.sonic.samples.clear()                 # forget the floor echoes from before
+            return False
+        cm = self.sonic.reading_cm(now, max_age=LOOK_S - LOOK_SETTLE_S)
+        self.pan_t, self.tilt_t = look["pan"], look["tilt"]
+        self._look = None
+        if cm is not None and cm / 100.0 < LOOK_FREE_M:
+            self._event("obstacle", f"Confirmed by the sensor: obstacle {cm:.0f} cm ahead. Waiting.", "warn")
+            self._ignore_cam_until, self._checked_until = 0.0, now + 3.0
+        else:
+            self._ignore_cam_until = now + IGNORE_FLAT_S
+            self.blocked, self._clear_since = False, None
+            self.pilot.v_limit = None
+            self._event("obstacle", "Nothing there for the sensor (something flat on the floor): driving on.")
+        self.sonic.samples.clear()
+        return True
+
+    def _apply_motion(self, target, steer_cmd, dt, nitro, diff=False):
+        cfg = self.cfg
+        if self.estop or not self.link_ok:
+            self.speed = 0.0
+        else:
+            accel = float(cfg["accel"]) * (3.0 if nitro else 1.0)
+            braking = abs(target) < abs(self.speed) or target * self.speed < 0
+            step = accel * (2.5 if braking else 1.0) * dt
+            self.speed += clamp(target - self.speed, -step, step)
+        v = self.speed if abs(self.speed) >= 0.5 else 0.0
+        min_drive = float(cfg["min_drive"])
+        if cfg["steer_mode"] == "servo":
+            # Steering servo on SERVO1 turns the front wheels.
+            sign = 1.0 if cfg["steer_reversed"] else -1.0
+            angle = 90.0 + float(cfg["steer_trim"]) + sign * steer_cmd * float(cfg["steer_max_deg"])
+            self.hw.steer(round(angle * 4) / 4)
+            if diff:
+                # Hold-to-drift (like a handbrake turn in a game): the two wheels ALSO run at different speeds on
+                # top of the servo, so the car turns much tighter, and spins on the spot when stopped.
+                left, right = mix_differential(v, steer_cmd, float(cfg["turn_ratio"]), float(cfg["turn_floor"]))
+                left, right = apply_balance(left, right, float(cfg["balance"]))
+                left, right = lift_stall(left, min_drive), lift_stall(right, min_drive)
+            else:
+                if v:
+                    v = (1 if v > 0 else -1) * max(abs(v), min_drive)
+                d = float(cfg["diff_assist"])
+                left = clamp(v * (1 + d * steer_cmd), -100, 100)
+                right = clamp(v * (1 - d * steer_cmd), -100, 100)
+                left, right = apply_balance(left, right, float(cfg["balance"]))
+        else:
+            # Differential steering: the two front wheels turn at different speeds.
+            s = -steer_cmd if cfg["steer_reversed"] else steer_cmd
+            left, right = mix_differential(v, s, float(cfg["turn_ratio"]), float(cfg["turn_floor"]))
+            left, right = apply_balance(left, right, float(cfg["balance"]))
+            left, right = lift_stall(left, min_drive), lift_stall(right, min_drive)
+        self.wheels = (left, right)
+        if cfg["motor_reversed"]:
+            left, right = -left, -right
+        self.hw.drive(left, right)  # unchanged values are skipped, so idling costs no I2C traffic
+
+    def _apply_camera(self, now, dt):
+        dp, dtl, ts = self.cam_vel
+        if now - ts < 0.25:
+            self.pan_t += dp * dt
+            self.tilt_t += dtl * dt
+            self._clamp_cam()
+        step = CAM_SLEW_DEG_S * dt
+        self.pan += clamp(self.pan_t - self.pan, -step, step)
+        self.tilt += clamp(self.tilt_t - self.tilt, -step, step)
+        pan = 180 - self.pan if self.cfg["cam_pan_reversed"] else self.pan
+        tilt = 180 - self.tilt if self.cfg["cam_tilt_reversed"] else self.tilt
+        self.hw.camera(round(pan * 2) / 2, round(tilt * 2) / 2)
+
+    def _update_lights(self, nitro):
+        if self.estop:
+            state = "estop"
+        elif not self.link_ok:
+            state = "link"
+        elif nitro:
+            state = "nitro"
+        elif self.mode == "auto":
+            state = "search" if self.auto_state == "search" else "auto"
+        else:
+            state = "manual" if abs(self.speed) > 1 else "idle"
+        self.lights.set_state(state)
+
+    # -- telemetry -----------------------------------------------------------
+    def _sonic_cm(self):
+        cm = self.sonic.reading_cm(time.time())
+        return None if cm is None else round(cm)
+
+    def hello(self, cid):
+        return {"t": "hello", "id": cid, "params": params_for_ui(), "cfg": self.cfg.as_dict(),
+                "songs": list(SONGS), "views": list(VIEWS),
+                "led_modes": USER_MODES, "colors": [c for c in COLORS if c != "off"]}
+
+    def snapshot(self):
+        r = self.vision.result
+        return {
+            "t": "state",
+            "mode": self.mode, "estop": self.estop, "link": self.link_ok, "driver": self.driver,
+            "auto_state": self.auto_state, "nitro": self.nitro_active, "diff": self.diff_active,
+            "speed": round(self.speed, 1), "steer": round(self.steer, 3),
+            "wheels": [round(self.wheels[0]), round(self.wheels[1])],
+            "steer_deg": round(self.steer * float(self.cfg["steer_max_deg"]), 1),
+            "cam": {"pan": round(self.pan_t, 1), "tilt": round(self.tilt_t, 1)},
+            "track": {"found": r.found, "reason": r.reason, "err": round(r.err, 3),
+                      "near": round(r.err_near, 3), "far": round(r.err_far, 3),
+                      "heading": round(r.heading_deg, 1), "conf": round(r.conf, 2),
+                      "thr": r.thr, "white": round(r.white_frac, 3), "metric": r.metric,
+                      "offset_cm": round(r.offset_m * 100, 1), "curv": round(r.curvature, 2),
+                      "visible_cm": round(r.visible_m * 100), "usable": self.line_usable,
+                      "junction_cm": None if r.junction_m is None else round(r.junction_m * 100)},
+            "plan": self.plan,
+            "line_ready": self.line_ready,
+            "kart": self.kart.snapshot(),
+            "calib_off": self.cfg["vision_mode"] != "simple"
+                         and (not self.cfg["cam_calibrated"]
+                              or abs(self.tilt - float(self.cfg["cam_calib_tilt"])) > 2.5),
+            "calib_known": bool(self.cfg["cam_calibrated"]),
+            "fps": round(self.vision.fps, 1), "latency": round(self.vision.latency_ms),
+            "proc_ms": round(self.vision.proc_ms, 1),
+            "camera": self.camera.backend, "camera_error": self.camera.error,
+            "playing": self.sound.now_playing,
+            "led": {"mode": self.lights.mode, "color": self.lights.color},
+            "cfg_version": self.cfg.version,
+            "rec": self.vision.recording(),
+            "obstacle": dict(self.obstacle.as_dict(), blocked=self.blocked, sonic_cm=self._sonic_cm()),
+            "events": list(self.events),
+        }

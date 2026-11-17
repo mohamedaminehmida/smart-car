@@ -1,0 +1,459 @@
+"""Camera frame -> TrackResult, plus the live views.
+
+Two detectors share one result type:
+  * "birdseye": Aymen's metric detector (line_detector.py). The floor is warped into a top view,
+    a white top-hat removes reflections, and the line comes out in centimetres and degrees.
+  * "simple": the plain threshold tracker (tracker.py), no camera geometry needed.
+"""
+import math
+
+import cv2
+import numpy as np
+
+from .geometry import CameraModel, calibrate_pitch
+from .line_detector import LineConfig, LineDetector
+from .tape_detector import TapeConfig, TapeDetector
+from .obstacles import DEFAULT_COLOUR_PATH, ObstacleColour, ObstacleDetector, lateral_gap
+from .tape_model import DEFAULT_MODEL_PATH, TapeClassifier
+from .tracker import (LineTracker, TrackResult, _label, render_mask as simple_mask,
+                      render_overlay as simple_overlay, render_pipeline as simple_pipeline)
+
+PX_PER_M = 160            # top-view resolution (6 mm per pixel): a good speed/accuracy trade on a Pi
+OFFSET_FULL_SCALE_M = 0.12  # line offset that fills the offset gauge
+GRID_M = (0.25, 0.5, 0.75, 1.0)
+GEOMETRY_KEYS = ("cam_hfov_deg", "cam_height_cm", "cam_pitch_deg", "tape_width_cm", "tophat_min",
+                 "view_far_cm")
+
+
+def solve_pitch_fov(height_m, frame_w, frame_h, marks):
+    """Camera tilt and field of view from two tape strips on the floor.
+
+    marks: [(image_row_in_pixels, distance_m), (image_row, distance_m)], the distance being measured on the floor from
+    the point right under the lens. A floor point at distance Z is seen at a depression angle atan(H / Z) below the
+    horizontal, and its image row v is atan((v - cy) / fy) below the optical axis, so
+        atan(H / Z) = tilt + atan((v - cy) / fy).
+    Two strips give two such equations for the two unknowns (tilt, fy). The height H must be measured.
+    Returns (pitch_deg, hfov_deg), or None when the marks cannot be right."""
+    (v1, z1), (v2, z2) = sorted(marks, key=lambda m: m[1])      # near strip first
+    if not (z1 > 0.02 and z2 > z1 and v1 > v2):                  # the farther strip must be higher in the image
+        return None
+    cy = frame_h / 2.0
+    wanted = math.atan(height_m / z1) - math.atan(height_m / z2)
+
+    def gap(fy):
+        return math.atan((v1 - cy) / fy) - math.atan((v2 - cy) / fy) - wanted
+
+    lo, hi = 60.0, 5000.0
+    if gap(lo) * gap(hi) > 0:
+        return None
+    for _ in range(80):
+        mid = (lo + hi) / 2.0
+        lo, hi = (mid, hi) if gap(lo) * gap(mid) > 0 else (lo, mid)
+    fy = (lo + hi) / 2.0
+    pitch = math.degrees(math.atan(height_m / z1) - math.atan((v1 - cy) / fy))
+    hfov = math.degrees(2.0 * math.atan((frame_w / 2.0) / fy))
+    if not (0.0 <= pitch <= 85.0 and 30.0 <= hfov <= 130.0):
+        return None
+    return pitch, hfov
+
+
+def _fit(img, w=640, h=480):
+    """Letterbox an image into w x h (nearest-neighbour: keeps masks crisp)."""
+    ih, iw = img.shape[:2]
+    s = min(w / iw, h / ih)
+    nw, nh = max(1, int(iw * s)), max(1, int(ih * s))
+    out = np.zeros((h, w, 3), np.uint8)
+    small = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_NEAREST)
+    if small.ndim == 2:
+        small = cv2.cvtColor(small, cv2.COLOR_GRAY2BGR)
+    out[(h - nh) // 2:(h - nh) // 2 + nh, (w - nw) // 2:(w - nw) // 2 + nw] = small
+    return out
+
+
+class Perception:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.simple = LineTracker()
+        self._det = None
+        self._geom_key = None
+        self._tape = None
+        self._tape_key = None
+        self.marks = []              # distances (m) typed in the calibration dialog, drawn in amber
+        self.tape_model_path = DEFAULT_MODEL_PATH
+        self.obstacle_colour_path = DEFAULT_COLOUR_PATH
+        self._obs, self._obs_key, self._obs_colour = None, None, None
+        self._obs_track = None       # (distance m, hits, time) of the nearest obstacle on the path
+        self._tape_model = None      # TapeClassifier once loaded, False when there is no model file
+        self.frame_size = (640, 480)
+
+    # -- camera geometry ---------------------------------------------------------------
+    def camera_model(self, w=None, h=None):
+        c = self.cfg
+        w, h = w or self.frame_size[0], h or self.frame_size[1]
+        return CameraModel(width=w, height=h, hfov_deg=float(c["cam_hfov_deg"]),
+                           height_m=float(c["cam_height_cm"]) / 100.0, pitch_deg=float(c["cam_pitch_deg"]))
+
+    def calibrate_pitch(self, v_frac, distance_m):
+        """Camera angle from one floor mark at a known distance (v_frac = image row, 0 top .. 1 bottom)."""
+        cam = self.camera_model()
+        return calibrate_pitch(cam, v_frac * (cam.height - 1), distance_m)
+
+    def calibrate_geometry(self, marks):
+        """marks: [(image_row_fraction 0..1, distance_m)] x 2 -> (pitch_deg, hfov_deg) or None."""
+        w, h = self.frame_size
+        return solve_pitch_fov(float(self.cfg["cam_height_cm"]) / 100.0, w, h, [(v * h, d) for v, d in marks])
+
+    def _detector(self):
+        c = self.cfg
+        key = tuple(c[k] for k in GEOMETRY_KEYS)
+        if key != self._geom_key:
+            tape = float(c["tape_width_cm"]) / 100.0
+            lc = LineConfig(px_per_m=PX_PER_M, line_width_m=tape, tophat_width_m=max(0.06, 3.3 * tape),
+                            tophat_min=int(c["tophat_min"]),
+                            z_range=(0.15, float(c["view_far_cm"]) / 100.0))
+            last_x = self._det.last_x if self._det is not None else None
+            self._det = LineDetector(self.camera_model(), lc)
+            self._det.last_x = last_x
+            self._geom_key = key
+        return self._det
+
+    def _tape_detector(self):
+        c = self.cfg
+        key = tuple(c[k] for k in ("cam_hfov_deg", "cam_height_cm", "cam_pitch_deg", "tape_width_cm",
+                                   "tape_proc_height", "tape_contrast", "tape_min_score", "tape_gap_cm",
+                                   "tape_learned", "tape_model_weight", "tape_colour_memory"))
+        if key != self._tape_key:
+            model = None
+            if c["tape_learned"]:
+                if self._tape_model is None:
+                    self._tape_model = TapeClassifier.load(self.tape_model_path) or False
+                model = self._tape_model or None
+            tc = TapeConfig(proc_height=int(c["tape_proc_height"]), contrast_min=int(c["tape_contrast"]),
+                            min_score=float(c["tape_min_score"]), tape_width_m=float(c["tape_width_cm"]) / 100.0,
+                            gap_max_m=float(c["tape_gap_cm"]) / 100.0, model=model,
+                            model_weight=float(c["tape_model_weight"]), colour_memory=bool(c["tape_colour_memory"]))
+            old = self._tape
+            self._tape = TapeDetector(self.camera_model(), tc)
+            if old is not None:
+                self._tape.colour = old.colour          # what was learned about the tape colour is kept
+            self._tape_key = key
+        return self._tape
+
+    # -- obstacles ----------------------------------------------------------------------
+    def obstacles(self, frame, res, now, corridor_half_m=0.12):
+        """Camera obstacles (every few frames, from the vision thread). Sets res.obstacle = the nearest one in the
+        corridor the car sweeps along the line, with how many detections in a row saw it ("hits")."""
+        c = self.cfg
+        key = tuple(c[k] for k in ("cam_hfov_deg", "cam_height_cm", "cam_pitch_deg", "obstacle_learned"))
+        if key != self._obs_key:
+            colour = None
+            if c["obstacle_learned"]:
+                if self._obs_colour is None:
+                    self._obs_colour = ObstacleColour.load(self.obstacle_colour_path) or False
+                colour = self._obs_colour or None
+            h, w = frame.shape[:2]
+            self._obs = ObstacleDetector(self.camera_model(w, h), colour=colour)
+            self._obs_key = key
+        found = self._obs.detect(frame)
+        path = res.path_m if res.found and res.path_m else None
+        ahead = [o for o in found if lateral_gap(o, path, corridor_half_m) <= 0.0]
+        res.debug["obstacles"] = found
+        if not ahead:
+            self._obs_track = None
+            res.obstacle = None
+            return
+        o = ahead[0]
+        hits = 1
+        if self._obs_track is not None and abs(self._obs_track[0] - o.distance_m) < 0.15 and now - self._obs_track[2] < 0.6:
+            hits = self._obs_track[1] + 1
+        self._obs_track = (o.distance_m, hits, now)
+        res.obstacle = dict(o.as_dict(), distance_m=o.distance_m, kind=o.kind, hits=hits)
+
+    def relearn_tape_colour(self):
+        """Forget the remembered tape colour: it is learned again from the next clear detections."""
+        if self._tape is not None:
+            self._tape.colour.reset()
+
+    # -- detection ----------------------------------------------------------------------
+    def process(self, frame, ts, frame_id):
+        h, w = frame.shape[:2]
+        self.frame_size = (w, h)
+        mode = self.cfg["vision_mode"]
+        if mode == "simple":
+            return self.simple.process(frame, self.cfg, ts, frame_id)
+        if mode == "tape":
+            return self._process_tape(frame, ts, frame_id)
+        det = self._detector()
+        m = det.detect(frame)
+        res = TrackResult(ts=ts, frame_id=frame_id, size=(w, h), metric=True,
+                          thr=int(self.cfg["tophat_min"]))
+        res.debug = {"m": m, "det": det}
+        res.white_frac = float(np.count_nonzero(m.mask)) / max(1, m.mask.size)
+        if not m.found:
+            res.reason = "no line in view"
+            return res
+        res.found, res.reason = True, "ok"
+        res.offset_m = m.offset_cm / 100.0
+        res.heading_deg = m.angle_deg
+        res.curvature, res.visible_m, res.conf = m.curvature, m.visible_until_m, m.confidence
+        res.junction_m, res.junction_branches = m.junction_m, m.junction_branches
+        res.coef, res.z_span = m.coef, m.z_span
+        res.points_m, res.points_px = m.points_m, m.points_px
+        res.err = res.err_near = float(np.clip(res.offset_m / OFFSET_FULL_SCALE_M, -1, 1))
+        z_far = min(m.z_span[1], det.cfg.z_ref + 0.3)
+        res.err_far = float(np.clip(np.polyval(m.coef, z_far) / OFFSET_FULL_SCALE_M, -1, 1))
+        return res
+
+    def _process_tape(self, frame, ts, frame_id):
+        """Aymen's tape detector: the same measurements as the bird's-eye detector, found by scoring candidates on
+        shape (sharp edges, perspective, no glare) instead of "bright and thin", so bright reflections lose."""
+        h, w = frame.shape[:2]
+        det = self._tape_detector()
+        m = det.detect(frame)
+        res = TrackResult(ts=ts, frame_id=frame_id, size=(w, h), metric=True, thr=int(self.cfg["tape_contrast"]))
+        res.debug = {"m": m, "det": det, "tape": True}
+        tape_mask = getattr(m, "tape_mask", None)
+        res.white_frac = 0.0 if tape_mask is None else float(np.count_nonzero(tape_mask)) / tape_mask.size
+        if not m.found or len(m.points_m) < 2:
+            best = max((c.score for c in getattr(m, "candidates", [])), default=None)
+            res.reason = "no tape in view" if best is None else f"no candidate looks like tape (best score {best:.1f})"
+            return res
+        if self.cfg["check_tape_width"] and self.cfg["cam_calibrated"]:
+            width = self._tape_width_m(m, det)
+            tape, tol = float(self.cfg["tape_width_cm"]) / 100.0, float(self.cfg["tape_width_tol"])
+            if width is not None and not (tape / tol <= width <= tape * tol):
+                res.reason = f"a {width * 100:.0f} cm wide band is not the {tape * 100:g} cm tape"
+                return res
+        P = np.array(m.points_m)                       # (X, Z) on the floor
+        path = getattr(m, "path_m", None)
+        if path is not None and len(path) >= 3:
+            # The traced tape is ordered along the line and may turn a corner (then X is no function of Z).
+            # The polynomial (offset, heading, curvature for the gauges) uses the part before it turns sideways;
+            # the pilot uses the whole polyline.
+            dz = np.diff(path[:, 1])
+            k = int(np.argmax(dz < 0.004)) + 1 if np.any(dz < 0.004) else len(path)
+            if path[k - 1, 1] - path[0, 1] >= 0.06:      # enough of it heads away from the car
+                P = path[:k]
+            res.path_m = [(round(float(x), 4), round(float(z), 4)) for x, z in path]
+            res.gaps_m = list(getattr(m, "gaps_m", []))
+            res.end_in_view = getattr(m, "end_in_view", None)
+        near = P[P[:, 1] <= float(self.cfg["view_far_cm"]) / 100.0]   # tight bends are fitted better over a short range
+        P = near if len(near) >= 3 else P
+        deg = 2 if len(P) >= 5 else 1
+        coef = np.polyfit(P[:, 1], P[:, 0], deg)
+        poly, z_ref = np.poly1d(coef), det.cfg.z_ref
+        slope = float(poly.deriv()(z_ref))
+        res.found, res.reason = True, "ok"
+        res.offset_m, res.heading_deg = float(poly(z_ref)), math.degrees(math.atan(slope))
+        res.curvature = float(poly.deriv(2)(z_ref)) / (1 + slope ** 2) ** 1.5 if deg == 2 else 0.0
+        res.visible_m, res.conf = float(P[:, 1].max()), m.confidence
+        res.coef, res.z_span = tuple(float(v) for v in coef), (float(P[:, 1].min()), float(P[:, 1].max()))
+        res.points_m, res.points_px = m.points_m, m.points_px
+        res.turn_ahead = bool(getattr(m, "turn_ahead", False))
+        res.err = res.err_near = float(np.clip(res.offset_m / OFFSET_FULL_SCALE_M, -1, 1))
+        z_far = min(res.z_span[1], det.cfg.z_ref + 0.3)
+        res.err_far = float(np.clip(np.polyval(res.coef, z_far) / OFFSET_FULL_SCALE_M, -1, 1))
+        return res
+
+    @staticmethod
+    def _tape_width_m(m, det):
+        """Real width of the selected band, from the calibrated camera (None if it cannot be measured).
+
+        A reflection streak is usually much wider (or thinner) than the tape; this is only meaningful once the
+        camera geometry is calibrated."""
+        tape, pts = getattr(m, "tape_mask", None), m.points_px
+        if tape is None or len(pts) < 3:
+            return None
+        h = tape.shape[0]
+        widths = []
+        for _, py in pts[:max(3, len(pts) // 2)]:                 # the near half of the tape: best resolution
+            row = int(min(max(py / m.scale, 0), h - 1))
+            cols = np.nonzero(tape[row])[0]
+            if cols.size < 3:
+                continue
+            X, Z = det.cam.pixel_to_ground(np.array([cols.min(), cols.max() + 1.0]), np.array([row, row], float))
+            if np.all(np.isfinite(Z)):
+                widths.append(abs(float(X[1] - X[0])))
+        if len(widths) < 2:
+            return None
+        slant = max(math.cos(math.radians(getattr(m, "image_angle_deg", 0.0))), 0.3)   # a slanted band cuts wider
+        return float(np.median(widths)) * slant
+
+    # -- views --------------------------------------------------------------------------
+    def render(self, view, frame, res):
+        img = self._render(view, frame, res)
+        if view == "overlay" and res.debug.get("obstacles"):
+            for o in res.debug["obstacles"]:
+                x, y, bw, bh = o.box_px
+                on = res.obstacle is not None and abs(res.obstacle["distance_m"] - o.distance_m) < 1e-6
+                col = (40, 40, 255) if on else (0, 160, 255)
+                cv2.rectangle(img, (x, y), (x + bw, y + bh), col, 2)
+                cv2.putText(img, f"{o.kind} {o.distance_m * 100:.0f} cm", (x, max(y - 6, 12)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
+        if view in ("raw", "overlay") and (self.cfg["show_rings"] or self.marks):
+            img = self._distance_rings(img if view == "overlay" else img.copy(), grid=bool(self.cfg["show_rings"]))
+        return img
+
+    def _render(self, view, frame, res):
+        if not res.metric:
+            if view == "raw":
+                return frame
+            return {"overlay": lambda: simple_overlay(frame, res), "mask": lambda: simple_mask(res),
+                    "pipeline": lambda: simple_pipeline(res)}[view]()
+        if view == "raw":
+            return frame
+        tape = res.debug.get("tape")
+        if view == "overlay":
+            return self._tape_candidates(self._overlay(frame, res), res) if tape else self._overlay(frame, res)
+        if view == "mask":
+            return self._tape_mask_view(res) if tape else self._topview(res, "mask")
+        return self._tape_pipeline(frame, res) if tape else self._pipeline(frame, res)
+
+    # -- views of the tape detector -----------------------------------------------------
+    def _tape_candidates(self, out, res):
+        """Outline every candidate with its score: green = accepted as the tape, red = rejected."""
+        m, det = res.debug["m"], res.debug["det"]
+        for cand in getattr(m, "candidates", [])[:6]:
+            if cand.contour is None:
+                continue
+            color = (0, 255, 0) if cand.score >= det.cfg.min_score else (70, 70, 255)
+            cc = (cand.contour * m.scale).astype(np.int32)
+            cv2.drawContours(out, [cc], -1, color, 1)
+            cv2.putText(out, f"{cand.score:.1f}", (int(cc[:, 0, 0].min()), int(cc[:, 0, 1].min()) + 13),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
+        return out
+
+    def _tape_mask_view(self, res):
+        m = res.debug["m"]
+        img = cv2.cvtColor(m.mask, cv2.COLOR_GRAY2BGR)
+        tape = getattr(m, "tape_mask", None)
+        if tape is not None:
+            img[tape] = (60, 230, 90)
+        out = _fit(img)
+        _label(out, "BRIGHTER THAN THE FLOOR (grey)  -  SELECTED TAPE (green)")
+        return out
+
+    def _tape_pipeline(self, frame, res):
+        m, det = res.debug["m"], res.debug["det"]
+        tile = (320, 240)
+        tape = getattr(m, "tape_mask", None)
+        lit = np.clip(m.loc.astype(np.int16) * 4, 0, 255).astype(np.uint8)
+        sel = m.img.copy()
+        if tape is not None:
+            sel[tape] = (0.4 * sel[tape] + 0.6 * np.array((60, 230, 90))).astype(np.uint8)
+        scored = cv2.resize(self._tape_candidates(frame.copy(), res), tile, interpolation=cv2.INTER_AREA)
+        tiles = [
+            ("1 CAMERA + WHITE BALANCE", cv2.resize(m.img, tile, interpolation=cv2.INTER_AREA)),
+            ("2 BRIGHTER THAN THE FLOOR", _fit(lit, *tile)),
+            ("3 CANDIDATES (sharp edges cut)", _fit(m.mask, *tile)),
+            ("4 SCORED: green = tape, red = rejected", scored),
+            ("5 SELECTED TAPE", cv2.resize(sel, tile, interpolation=cv2.INTER_AREA)),
+            (f"6 off {res.offset_m * 100:+.1f} cm  conf {res.conf:.2f}",
+             cv2.resize(self._overlay(frame, res), tile, interpolation=cv2.INTER_AREA)),
+        ]
+        for name, img in tiles:
+            _label(img, name)
+        return np.vstack([np.hstack([t[1] for t in tiles[:3]]), np.hstack([t[1] for t in tiles[3:]])])
+
+    def _distance_rings(self, img, grid=True):
+        """Lines across the floor at known distances from the point under the lens, drawn with the CURRENT camera
+        geometry: where the car believes 25, 50, 75, 100 cm are. Lay a tape strip at a measured distance: if the
+        calibration is right, it sits on the ring. The thicker orange lines are D1 / D2, the distances typed in the
+        calibration dialog; one that falls outside the picture is shown by an arrow at the edge."""
+        h, w = img.shape[:2]
+        cam = self.camera_model(w, h)
+        rings = [(z, (255, 200, 60), 1, f"{int(z * 100)} cm", None) for z in GRID_M] if grid else []
+        rings += [(d, (0, 150, 255), 3, f"D{i + 1} = {d * 100:g} cm", f"D{i + 1}") for i, d in enumerate(self.marks)]
+        for z, color, thick, text, tag in rings:
+            (u0, v0), (u1, v1) = cam.ground_to_pixel(np.array([-0.3, 0.3]), np.array([z, z]))
+            if 0 <= v0 < h:
+                cv2.line(img, (int(u0), int(v0)), (int(u1), int(v1)), color, thick, cv2.LINE_AA)
+                cv2.putText(img, text, (int(min(u1, w - 130)) + 4, int(v1) - 6), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.55 if tag else 0.45, color, 2 if tag else 1, cv2.LINE_AA)
+            elif tag:
+                above = v0 < 0
+                where = "above" if above else "below"
+                row = 16 + 18 * int(tag[1:]) if above else h - 14 - 18 * (len(self.marks) - int(tag[1:]))
+                cv2.putText(img, f"{'^' if above else 'v'} {tag} ({z * 100:g} cm) is {where} the picture: "
+                                 f"tilt the camera {'up' if above else 'down'} or check the calibration",
+                            (8, row), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
+        return img
+    def _project(self, res, X, Z):
+        # (the tape detector's own camera is at its processing size: project with the frame's size)
+        cam = self.camera_model(*res.size) if res.debug.get("tape") else res.debug["det"].cam
+        return cam.ground_to_pixel(np.asarray(X, float), np.asarray(Z, float))
+
+    def _overlay(self, frame, res):
+        out = frame.copy()
+        det = res.debug["det"]
+        h, w = out.shape[:2]
+        cv2.line(out, (w // 2, 0), (w // 2, h), (255, 220, 0), 1, cv2.LINE_AA)
+        if res.found and res.coef is not None:
+            zs = np.linspace(res.z_span[0], res.z_span[1], 24)
+            xs = np.polyval(res.coef, zs)
+            tint = out.copy()
+            contours = res.debug["m"].contours[:1] if res.debug.get("tape") and getattr(res.debug["m"], "contours", None) else None
+            if contours:            # the tape detector knows the real outline: show it, whatever the calibration
+                cv2.drawContours(tint, contours, -1, (60, 230, 90), -1)
+            else:                   # otherwise the tape band as the calibrated geometry predicts it
+                half = float(self.cfg["tape_width_cm"]) / 200.0
+                left = self._project(res, xs - half, zs)
+                right = self._project(res, xs + half, zs)
+                cv2.fillPoly(tint, [np.vstack([left, right[::-1]]).astype(np.int32)], (60, 230, 90))
+            out = cv2.addWeighted(tint, 0.5, out, 0.5, 0)
+            center = self._project(res, xs, zs).astype(np.int32)
+            cv2.polylines(out, [center.reshape(-1, 1, 2)], False, (0, 220, 255), 2, cv2.LINE_AA)
+            for p in res.points_px:
+                cv2.circle(out, (int(p[0]), int(p[1])), 5, (0, 220, 255), -1, cv2.LINE_AA)
+            _label(out, f"off {res.offset_m * 100:+.1f} cm  ang {res.heading_deg:+.0f}  "
+                        f"curv {res.curvature:+.2f}  seen {res.visible_m * 100:.0f} cm", (8, h - 10))
+        else:
+            _label(out, "LINE LOST - " + res.reason, (10, h - 12), (80, 80, 255), 0.55)
+        return out
+
+    def _topview_canvas(self, res, base):
+        """Top-view image with the fitted path drawn on it (top-view pixel = (X - x0, zmax - Z) * px_per_m)."""
+        det = res.debug["det"]
+        c = det.cfg
+        img = base if base.ndim == 3 else cv2.cvtColor(base, cv2.COLOR_GRAY2BGR)
+        img = img.copy()
+
+        def px(X, Z):
+            return int((X - c.x_range[0]) * c.px_per_m), int((c.z_range[1] - Z) * c.px_per_m)
+
+        for z in GRID_M:
+            if z < c.z_range[1]:
+                cv2.line(img, px(c.x_range[0], z), px(c.x_range[1], z), (120, 90, 30), 1)
+        cv2.line(img, px(0, c.z_range[0]), px(0, c.z_range[1]), (120, 90, 30), 1)
+        if res.found and res.coef is not None:
+            zs = np.linspace(res.z_span[0], res.z_span[1], 24)
+            pts = np.array([px(np.polyval(res.coef, z), z) for z in zs], np.int32)
+            cv2.polylines(img, [pts.reshape(-1, 1, 2)], False, (0, 220, 255), 1, cv2.LINE_AA)
+            for X, Z in res.points_m:
+                cv2.circle(img, px(X, Z), 3, (60, 90, 255), -1)
+        return img
+
+    def _topview(self, res, which):
+        m = res.debug["m"]
+        base = m.mask if which == "mask" else m.topview
+        out = _fit(self._topview_canvas(res, base))
+        _label(out, f"TOP VIEW {which.upper()}  1 m grid in 25 cm steps")
+        return out
+
+    def _pipeline(self, frame, res):
+        m = res.debug["m"]
+        tile = (320, 240)
+        small = cv2.resize(frame, tile, interpolation=cv2.INTER_AREA)
+        tophat = cv2.convertScaleAbs(m.tophat, alpha=4.0)
+        tiles = [
+            ("1 CAMERA", small),
+            ("2 BIRD'S-EYE FLOOR", _fit(m.topview, *tile)),
+            ("3 TOP-HAT (thin bright)", _fit(tophat, *tile)),
+            ("4 MASK", _fit(m.mask, *tile)),
+            ("5 PATH (metres)", _fit(self._topview_canvas(res, m.topview), *tile)),
+            (f"6 off {res.offset_m * 100:+.1f} cm  conf {res.conf:.2f}",
+             cv2.resize(self._overlay(frame, res), tile, interpolation=cv2.INTER_AREA)),
+        ]
+        for name, img in tiles:
+            _label(img, name)
+        return np.vstack([np.hstack([t[1] for t in tiles[:3]]), np.hstack([t[1] for t in tiles[3:]])])

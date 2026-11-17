@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G7 Smart Car Console</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0f17'/%3E%3Cpath d='M9 24l5-16h4l5 16' stroke='%2338e1ff' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#121a2b"/><path d="M9 25l5-17h4l5 17" stroke="#38e1ff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 12v2m0 3v2" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg>
+    <div><b>G7 Smart Car</b><span>Console</span></div>
+  </div>
+  <div class="pills">
+    <span class="pill" id="pLink"><i></i><em>Offline</em></span>
+    <span class="pill" id="pCam"><i></i><em>Camera</em></span>
+    <span class="pill mono" id="pFps">-- fps</span>
+    <span class="pill mono" id="pLat">-- ms</span>
+    <span class="pill" id="pPad"><i></i><em>No gamepad</em></span>
+  </div>
+  <div class="spacer"></div>
+  <button class="ghost" id="btnHelp" title="Controls (?)">Controls</button>
+  <button class="estop" id="btnEstop" title="Emergency stop (Space)">
+    <span>STOP</span><small>Space</small>
+  </button>
+</header>
+
+<div class="banner" id="banner" hidden>
+  <b>EMERGENCY STOP ACTIVE</b> motors are disabled and the autopilot is off.
+  <button id="btnReset">Re-arm</button>
+</div>
+
+<main class="layout">
+  <section class="col-main">
+    <div class="card vision">
+      <div class="card-head">
+        <h2>What the car sees</h2>
+        <div class="tabs" id="viewTabs">
+          <button data-view="raw">Camera <kbd>1</kbd></button>
+          <button data-view="overlay" class="on">Tracking <kbd>2</kbd></button>
+          <button data-view="mask">Mask <kbd>3</kbd></button>
+          <button data-view="pipeline">Pipeline <kbd>4</kbd></button>
+        </div>
+        <button class="learn toggle" id="btnMarks" aria-pressed="false" title="Show the distances D1 and D2 (from the calibration dialog) as orange lines on the camera view">D1 &middot; D2</button>
+        <button class="learn toggle" id="btnRings" aria-pressed="true" title="Show / hide the distance rings (25, 50, 75, 100 cm) on the camera views">Distances</button>
+        <button class="learn" id="btnCalibCam" title="Tell the car how the camera is tilted, using a tape mark at a known distance">Calibrate angle</button>
+        <button class="learn" id="btnLearn" title="Put the tape under the centre of the view, then press">Learn tape</button>
+        <button class="learn toggle" id="btnRec" aria-pressed="false" title="Record the raw camera to pi/recordings/ (training data for the tape detector: tools/tape_label.py)">&#9679; Rec</button>
+        <button class="icon" id="btnFull" title="Fullscreen (F)">&#x26F6;</button>
+      </div>
+      <div class="stage" id="stage">
+        <img id="feed" alt="Live camera view">
+        <div class="stage-empty" id="feedEmpty">Waiting for the camera&hellip;</div>
+        <div class="hud">
+          <span class="chip" id="hLine">LINE</span>
+          <span class="chip mono" id="hErr">err --</span>
+          <span class="chip mono" id="hHdg">hdg --</span>
+          <span class="chip mono" id="hConf">conf --</span>
+          <button class="chip bad" id="hCalib" hidden title="Open the camera calibration">camera not calibrated</button>
+          <span class="chip diff" id="hDiff" hidden>DIFF STEER (X held)</span>
+          <span class="chip kart" id="hKart" hidden>KART</span>
+        </div>
+        <div class="nitro-glow" id="nitroGlow"></div>
+        <div class="kart-count" id="kartCount" aria-live="assertive"></div>
+      </div>
+    </div>
+
+    <div class="card planner">
+      <div class="card-head"><h2>Path planner</h2><span class="plan-tag mono" id="planTag">autopilot off</span></div>
+      <canvas id="planCanvas" height="250"></canvas>
+      <div class="plan-stats mono">
+        <span>look-ahead <b id="pLook">--</b></span>
+        <span>curvature <b id="pCurv">--</b></span>
+        <span>speed <b id="pSpeed">--</b></span>
+        <span>limited by <b id="pLimit">--</b></span>
+        <span>delay compensated <b id="pPlanLat">--</b></span>
+      </div>
+    </div>
+
+    <div class="card telemetry">
+      <div class="gauges">
+        <div class="gauge">
+          <h3>Steering <small>(wheel speeds)</small></h3>
+          <svg viewBox="0 0 120 120" id="steerSvg" aria-label="Front wheel speeds">
+            <polygon points="60,2 68,13 52,13" class="nose"/>
+            <g id="carIcon">
+              <rect x="34" y="16" width="52" height="64" rx="14" class="body"/>
+              <rect id="wheelL" x="20" y="20" width="16" height="30" rx="5" class="wheel"/>
+              <rect id="wheelR" x="84" y="20" width="16" height="30" rx="5" class="wheel"/>
+              <circle cx="60" cy="94" r="7" class="wheel"/>
+              <line x1="60" y1="80" x2="60" y2="87" class="axle"/>
+            </g>
+          </svg>
+          <div class="big mono"><small>L</small> <span id="vL">0</span> <small>R</small> <span id="vR">0</span></div>
+          <div class="sub" id="vTurn">straight</div>
+        </div>
+        <div class="gauge">
+          <h3>Speed</h3>
+          <div class="speedbar"><div class="fill" id="speedFill"></div><div class="mid"></div></div>
+          <div class="big mono"><span id="vSpeed">0</span><small>%</small></div>
+          <div class="sub" id="vState">Idle</div>
+        </div>
+        <div class="gauge wide">
+          <h3>Line offset <small>(car &rarr; line)</small></h3>
+          <div class="errbar"><div class="center"></div><div class="far" id="errFar"></div><div class="mark" id="errMark"></div></div>
+          <div class="big mono" id="vErr">--</div>
+          <div class="sub" id="vTrack">&nbsp;</div>
+        </div>
+      </div>
+      <canvas id="chart" height="150"></canvas>
+      <div class="legend"><i style="--c:var(--cyan)"></i>line error <i style="--c:var(--magenta)"></i>steering <i style="--c:var(--green)"></i>speed</div>
+    </div>
+  </section>
+
+  <aside class="col-side">
+    <div class="card drive">
+      <div class="card-head"><h2>Drive</h2><span class="mode" id="modeTag">MANUAL</span></div>
+      <button class="auto" id="btnAuto" aria-pressed="false">
+        <span class="knob"></span>
+        <span class="auto-txt"><b>AUTOPILOT</b><small id="autoSub">Follow the white line</small></span>
+        <kbd>P</kbd>
+      </button>
+      <label class="slider"><span>Manual speed</span><output id="oManual">60%</output>
+        <input type="range" id="sManual" min="10" max="100" step="1" data-key="manual_speed"></label>
+      <label class="slider"><span>Autopilot speed</span><output id="oAuto">35%</output>
+        <input type="range" id="sAuto" min="10" max="100" step="1" data-key="auto_speed"></label>
+      <div class="actions">
+        <button class="nitro" id="btnNitro"><b>NITRO</b><small>hold &middot; <kbd>Shift</kbd> &middot; R1</small></button>
+        <button class="horn" id="btnHorn" title="Horn (H / L1). Hold to keep honking"><b>HORN</b><small><kbd>H</kbd> &middot; L1</small></button>
+      </div>
+      <div class="padkeys" aria-hidden="true">
+        <kbd>W</kbd><div><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></div>
+      </div>
+    </div>
+
+    <div class="card cam">
+      <div class="card-head"><h2>Camera orientation</h2>
+        <div class="mini-btns">
+          <button id="cCenter" title="C">Centre</button>
+          <button id="cLine" title="L">Line view</button>
+        </div>
+      </div>
+      <div class="cam-body">
+        <canvas id="pad" width="200" height="200"></canvas>
+        <div class="cam-ctrl">
+          <label class="slider"><span>Pan</span><output id="oPan">90&deg;</output><input type="range" id="sPan" min="0" max="180" step="1"></label>
+          <label class="slider"><span>Tilt</span><output id="oTilt">90&deg;</output><input type="range" id="sTilt" min="0" max="180" step="1"></label>
+          <button class="wide-btn" id="cSetCenter" title="Use the current camera position as the centre">Set current as centre</button>
+          <button class="wide-btn" id="cSave">Save as Line view</button>
+          <p class="hint">Arrow keys or right stick move the camera. Move it until it looks straight ahead, press "Set current as centre", then aim it at the floor and save the line view.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="card fx">
+      <div class="card-head"><h2>Lights &amp; sound</h2></div>
+      <label class="kart-toggle" id="kartBox" title="Arcade racing theme: 3-2-1-GO countdown, music that speeds up with the car, drift sparks, turbo, item box, rainbow lights. Space (emergency stop) or unticking switches it off.">
+        <input type="checkbox" id="kartToggle">
+        <span class="kart-flag" aria-hidden="true"></span>
+        <span class="kart-text"><b>KART MODE</b><small>race sounds, music and lights &middot; hold <kbd>X</kbd> to drift</small></span>
+      </label>
+      <div class="row-label">LED</div>
+      <div class="swatches" id="swatches"></div>
+      <div class="chips" id="ledModes"></div>
+      <div class="row-label">Buzzer</div>
+      <div class="chips"><button id="bStopMusic" class="warn">Stop music <kbd>M</kbd></button></div>
+      <div class="songs" id="songs"></div>
+      <div class="now" id="nowPlaying" hidden></div>
+    </div>
+
+    <div class="card tune">
+      <details>
+        <summary><h2>Tuning</h2><small>saved automatically</small></summary>
+        <div id="tuning"></div>
+        <button class="wide-btn danger" id="btnCfgReset">Reset all to defaults</button>
+      </details>
+    </div>
+  </aside>
+</main>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<dialog id="calibDlg">
+  <h2>Calibrate the camera</h2>
+  <p class="hint">The car needs three things to read distances from the picture: the <b>height</b> of the lens, its <b>tilt</b> and its
+  <b>field of view</b>. You measure the height; two tape strips at known distances give the other two.</p>
+  <div class="calib-top">
+  <svg viewBox="0 0 660 290" class="calib-svg" role="img" aria-label="Side view: camera at height H above the floor, point P under the lens, tape strips at distances D1 and D2 from P">
+    <line x1="30" y1="215" x2="640" y2="215" class="floor"/>
+    <line x1="144" y1="115" x2="240" y2="215" class="ray"/>
+    <line x1="144" y1="115" x2="640" y2="168" class="ray dashed"/>
+    <line x1="120" y1="128" x2="120" y2="215" class="dash"/>
+    <g transform="translate(120 105) rotate(22)"><rect x="-26" y="-14" width="52" height="28" rx="6" class="cam"/><circle cx="26" cy="0" r="7" class="lens"/></g>
+    <circle cx="120" cy="215" r="5" class="pt"/>
+    <text x="120" y="237" class="lbl" text-anchor="middle">P</text>
+    <text x="60" y="176" class="lbl amber">H</text>
+    <line x1="80" y1="108" x2="80" y2="215" class="dim"/>
+    <line x1="74" y1="108" x2="86" y2="108" class="dim"/>
+    <text x="150" y="97" class="small">lens</text>
+    <rect x="268" y="208" width="14" height="7" class="strip"/>
+    <rect x="418" y="208" width="14" height="7" class="strip"/>
+    <text x="275" y="198" class="small" text-anchor="middle">strip 1</text>
+    <text x="425" y="198" class="small" text-anchor="middle">strip 2</text>
+    <line x1="120" y1="256" x2="275" y2="256" class="dim"/><line x1="275" y1="215" x2="275" y2="256" class="dash"/>
+    <text x="197" y="250" class="lbl amber" text-anchor="middle">D1</text>
+    <line x1="120" y1="278" x2="425" y2="278" class="dim"/><line x1="425" y1="215" x2="425" y2="278" class="dash"/>
+    <text x="272" y="272" class="lbl amber" text-anchor="middle">D2</text>
+    <text x="640" y="205" class="small" text-anchor="end">floor</text>
+  </svg>
+  <div class="calib-live">
+    <div class="calib-live-head"><b>Live camera</b>
+      <label class="chk inline"><input type="checkbox" id="cShow" checked> Show D1 / D2 on the camera</label></div>
+    <img id="calibPreview" alt="Live camera with the D1 and D2 lines">
+    <p class="hint">The <b style="color:#ff9a1f">orange lines</b> are where the car <i>currently thinks</i> D1 and D2 are, and they move
+    as you type. Put the tape strips at the <b>real</b> distances, measured with a ruler (they need not sit on the lines yet). Then you
+    click each strip, and after the calibration the lines fall on the strips.</p>
+  </div>
+  </div>
+  <ol class="calib-steps">
+    <li><b>H</b>: with a ruler, from the floor to the middle of the lens.</li>
+    <li><b>P</b> is the spot on the floor straight below the lens. Lay a strip of tape across the floor, straight in front of the lens,
+      at distance <b>D1</b> from P (about 30 cm). Measure along the floor.</li>
+    <li>A second strip farther away at <b>D2</b> (about twice D1). Both strips must be visible in the picture.</li>
+    <li>Press <b>Start</b>, then click the middle of strip 1, then strip 2, in the camera view. The amber lines show where the car
+      currently <i>thinks</i> D1 and D2 are.</li>
+  </ol>
+  <div class="calib-grid">
+    <label>H, lens height (cm)<input id="cH" type="number" min="3" max="40" step="0.5"></label>
+    <label>D1, first strip (cm)<input id="cD1" type="number" min="10" max="150" step="1" value="30"></label>
+    <label>D2, second strip (cm)<input id="cD2" type="number" min="10" max="150" step="1" value="60"></label>
+  </div>
+  <label class="chk"><input type="checkbox" id="cTwo" checked> Use both strips (also finds the field of view; recommended for a USB webcam)</label>
+  <div class="dlg-actions"><button class="wide-btn" id="cStart">Start</button><button class="wide-btn" id="cCancel">Cancel</button></div>
+</dialog>
+
+<dialog id="help">
+  <h2>Controls</h2>
+  <div class="help-grid">
+    <div>
+      <h3>Keyboard</h3>
+      <dl>
+        <dt><kbd>W</kbd><kbd>S</kbd></dt><dd>Forward / reverse</dd>
+        <dt><kbd>A</kbd><kbd>D</kbd></dt><dd>Steer left / right</dd>
+        <dt><kbd>Shift</kbd></dt><dd>NITRO (full speed, hold)</dd>
+        <dt><kbd>X</kbd></dt><dd>Hold: differential steering on top of the servo (tight turn / spin). In kart mode: drift, sparks charge, release for a boost</dd>
+        <dt><kbd>Space</kbd></dt><dd>EMERGENCY STOP</dd>
+        <dt><kbd>R</kbd></dt><dd>Re-arm after a stop</dd>
+        <dt><kbd>P</kbd></dt><dd>Autopilot on / off</dd>
+        <dt><kbd>&uarr;</kbd><kbd>&darr;</kbd><kbd>&larr;</kbd><kbd>&rarr;</kbd></dt><dd>Move the camera</dd>
+        <dt><kbd>C</kbd> <kbd>L</kbd></dt><dd>Camera centre / line view</dd>
+        <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Speed &minus; / + (current mode)</dd>
+        <dt><kbd>H</kbd> <kbd>M</kbd></dt><dd>Horn / stop music</dd>
+        <dt><kbd>1</kbd>&ndash;<kbd>4</kbd> <kbd>F</kbd></dt><dd>Views / fullscreen</dd>
+      </dl>
+    </div>
+    <div>
+      <h3>PS4 controller (Bluetooth)</h3>
+      <dl>
+        <dt>R2 / L2</dt><dd>Throttle / reverse (analog)</dd>
+        <dt>Left stick</dt><dd>Steering</dd>
+        <dt>R1</dt><dd>NITRO (hold)</dd>
+        <dt>&#10005; Cross (hold)</dt><dd>Differential steering on top of the servo (tight turn / spin)</dd>
+        <dt>Right stick</dt><dd>Camera pan / tilt</dd>
+        <dt>&#9651; Triangle</dt><dd>Autopilot on / off</dd>
+        <dt>&#9711; Circle</dt><dd>EMERGENCY STOP</dd>
+        <dt>Options</dt><dd>Re-arm</dd>
+        <dt>L1</dt><dd>Horn</dd>
+        <dt>&#9723; Square</dt><dd>Stop music</dd>
+        <dt>Share / R3</dt><dd>Line view / centre camera</dd>
+        <dt>D-pad &uarr;&darr;</dt><dd>Speed + / &minus;</dd>
+        <dt>D-pad &larr;&rarr;</dt><dd>Change view</dd>
+        <dt>Touchpad</dt><dd>Next LED mode</dd>
+      </dl>
+    </div>
+  </div>
+  <p class="hint">If the controller is not detected, press any button on it. Browsers only expose gamepads
+  to secure pages: open this page via <code>https://</code> (see README) or in Chrome allow the Pi address under
+  <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>.</p>
+  <form method="dialog"><button class="wide-btn">Close</button></form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
