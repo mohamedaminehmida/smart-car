@@ -6,6 +6,7 @@ curve fit, latency compensation, pure pursuit, wheel mix) is exercised exactly a
 tell: real motor dynamics, lens distortion, lighting. Real tuning is still needed.
 """
 import math
+from contextlib import contextmanager
 
 import cv2
 import numpy as np
@@ -18,6 +19,17 @@ from car.perception import Perception
 
 TAPE_M = 0.05
 CAMERA = CameraModel(width=640, height=480, hfov_deg=66.0, height_m=0.12, pitch_deg=20.0)
+
+
+@contextmanager
+def using_camera(cam):
+    """Render with another camera (e.g. the head panned or tilted): `with using_camera(replace(CAMERA, yaw_deg=20)):`"""
+    global CAMERA
+    old, CAMERA = CAMERA, cam
+    try:
+        yield cam
+    finally:
+        CAMERA = old
 
 
 def straight(length=4.0):
@@ -185,12 +197,17 @@ def cross_track(path, pose):
 
 
 def run(path, tmp_path, start=(0.0, 0.0, 0.0), seconds=8.0, nitro=False, overrides=None, glare=False,
-        latency=0.12, frame_dt=0.05, compensate=True, seed=1):
+        latency=0.12, frame_dt=0.05, compensate=True, seed=1, pilot=None, hook=None, render_fn=None):
+    """pilot: any object with the pilot interface (default: a new PathFollower), e.g. a car.pilots model or ModelBank.
+    hook(info): called every tick after the pilot, info = dict(t, cfg, pilot, out, res, pose, frame) (frame = the
+    last rendered camera image); it may change info["cfg"] (e.g. switch auto_model). render_fn(path, pose, glare,
+    rng) -> image replaces render() (e.g. distractor lines, see the helpers at the end)."""
     cfg = Config(str(tmp_path / "sim.json"))
     cfg.set("vision_mode", "birdseye")      # the detector under test is chosen by the test
     for k, v in (overrides or {}).items():
         cfg.set(k, v)
-    perception, pilot = Perception(cfg), PathFollower()
+    perception, pilot = Perception(cfg), (PathFollower() if pilot is None else pilot)
+    draw = render if render_fn is None else render_fn
     if not compensate:
         pilot._motion_since = lambda t0: (0.0, 0.0, 0.0)
     rng = np.random.default_rng(seed)
@@ -200,17 +217,19 @@ def run(path, tmp_path, start=(0.0, 0.0, 0.0), seconds=8.0, nitro=False, overrid
     px, pz, psi = start                      # camera pose; with a servo the car turns about its rear wheel
     rx, rz = px - wheelbase * math.sin(psi), pz - wheelbase * math.cos(psi)
     dt, t, next_frame = 0.02, 0.0, 0.0
-    pending, res, fid = [], None, 0
+    pending, res, fid, frame = [], None, 0, None
     errs, states, speeds, ends = [], [], [], None
     while t < seconds:
         if t >= next_frame:
-            frame = render(path, (px, pz, psi), glare, rng)
+            frame = draw(path, (px, pz, psi), glare, rng)
             pending.append((t + latency, perception.process(frame, t, fid)))
             fid += 1
             next_frame += frame_dt
         while pending and pending[0][0] <= t:
             res = pending.pop(0)[1]
         out = pilot.update(res, cfg, t, dt, nitro)
+        if hook is not None:
+            hook(dict(t=t, cfg=cfg, pilot=pilot, out=out, res=res, pose=(px, pz, psi), frame=frame))
         if out.stop:
             states.append(out.state)
             ends = t
@@ -293,3 +312,273 @@ def draw_floor_stain(img, x, z, w=0.20, d=0.15, colour=(70, 120, 175)):
     uv = CAMERA.ground_to_pixel(q[:, 0], q[:, 1])
     cv2.fillConvexPoly(img, np.clip(uv, -5000, 5000).astype(np.int32), colour)
     return img
+
+
+# ---- helpers for the following-model bench (tools/bench_models.py, tests/test_models.py) [C1] ------------------
+def progress(path, pose):
+    """(distance driven along the path to the point nearest the car, total length of the path)."""
+    pts = path[0] if isinstance(path, tuple) else path
+    s = arc_length(pts)
+    return float(s[int(np.argmin(np.hypot(pts[:, 0] - pose[0], pts[:, 1] - pose[1])))]), float(s[-1])
+
+
+def with_distractor(offset=0.15, width=0.02, colour=(235, 228, 215), tape_colour=BEIGE):
+    """render_fn: our beige tape plus another, thinner, whiter line running beside it, `offset` m to the side (a
+    painted line, another team's tape)."""
+    def draw(path, pose, glare, rng):
+        pts = path[0] if isinstance(path, tuple) else path
+        t = np.gradient(pts, axis=0)
+        t /= np.maximum(np.hypot(t[:, 0], t[:, 1]), 1e-9)[:, None]
+        other = pts + offset * np.stack([t[:, 1], -t[:, 0]], 1)      # to the right of the tape
+        img = render(path, pose, glare, rng, colour=tape_colour)
+        return draw_other_line(img, other, pose, width, colour)
+    return draw
+
+
+def aligned_start(path):
+    """Start pose on the first point of the path with z >= 0, pointing along it."""
+    pts = path[0] if isinstance(path, tuple) else path
+    i = int(np.argmax(pts[:, 1] >= 0.0))
+    j = min(i + 3, len(pts) - 1)
+    return (float(pts[i, 0]), float(pts[i, 1]), float(math.atan2(pts[j, 0] - pts[i, 0], pts[j, 1] - pts[i, 1])))
+
+# ---- a floor with a texture fixed in the world (visual odometry tests, engineer [A]) ---------------------------
+class TexturedFloor:
+    """Floor whose grain stays put in the world while the car moves, so the visual odometry has something to track
+    (render() above adds per-frame noise, which is the opposite: it never moves with the floor).
+
+    The floor and the tape are painted once into a big top-view texture (px_per_m), then each frame is that texture
+    seen through the current CAMERA with a homography (the floor is a plane). grain = contrast of the floor speckle
+    (0 = perfectly plain), tape_grain = roughness of the tape surface."""
+
+    def __init__(self, path=None, seed=0, grain=10.0, tape_grain=25.0, colour=BEIGE, tape=TAPE_M, px_per_m=500,
+                 x_range=(-0.8, 0.8), z_range=(-0.6, 3.5), base=(60, 64, 68), speckle_px=1.2):
+        rng = np.random.default_rng(seed)
+        self.ppm, self.x0, self.z1 = px_per_m, x_range[0], z_range[1]
+        self.base = base
+        w = int((x_range[1] - x_range[0]) * px_per_m)
+        h = int((z_range[1] - z_range[0]) * px_per_m)
+        tex = np.empty((h, w, 3), np.float32)
+        tex[:] = base
+        if grain > 0:
+            n = cv2.GaussianBlur(rng.standard_normal((h, w)).astype(np.float32), (0, 0), speckle_px)
+            tex += (grain / max(float(n.std()), 1e-6)) * n[..., None]
+        if path is not None and len(path) >= 2:
+            mask = np.zeros((h, w), np.uint8)
+            pts = np.stack([(path[:, 0] - self.x0) * px_per_m, (self.z1 - path[:, 1]) * px_per_m], 1)
+            cv2.polylines(mask, [np.round(pts).astype(np.int32).reshape(-1, 1, 2)], False, 255,
+                          max(1, int(round(tape * px_per_m))))
+            t = np.empty_like(tex)
+            t[:] = colour
+            if tape_grain > 0:
+                n = cv2.GaussianBlur(rng.standard_normal((h, w)).astype(np.float32), (0, 0), speckle_px)
+                t += (tape_grain / max(float(n.std()), 1e-6)) * n[..., None]
+            tex[mask > 0] = t[mask > 0]
+        self.texture = np.clip(tex, 0, 255).astype(np.uint8)
+
+    def render(self, pose):
+        """Camera image for the car at pose (x, z, heading), like render()."""
+        px, pz, psi = pose
+        c, s = math.cos(psi), math.sin(psi)
+        X = np.array([-0.3, 0.3, 0.3, -0.3])          # four floor points in front of the camera (car frame)
+        Z = np.array([1.0, 1.0, 0.3, 0.3])
+        wx, wz = px + X * c + Z * s, pz - X * s + Z * c
+        tex_pts = np.stack([(wx - self.x0) * self.ppm, (self.z1 - wz) * self.ppm], 1).astype(np.float32)
+        img_pts = CAMERA.ground_to_pixel(X, Z).astype(np.float32)
+        Hm = cv2.getPerspectiveTransform(tex_pts, img_pts)
+        img = cv2.warpPerspective(self.texture, Hm, (CAMERA.width, CAMERA.height), flags=cv2.INTER_LINEAR,
+                                  borderMode=cv2.BORDER_CONSTANT, borderValue=self.base)
+        sky = int(max(0, min(CAMERA.height, math.ceil(CAMERA.horizon_v() + 3))))
+        img[:sky] = self.base                          # above the horizon the plane mapping is meaningless
+        return img
+
+
+def drive_frames(floor, speed_mps, fps=20.0, n=12, start=(0.0, 0.0, 0.0), yaw_rate=0.0):
+    """Frames of a car driving at a known speed (and yaw rate, rad/s) over a TexturedFloor: [(image, ts)]."""
+    x, z, psi = start
+    out, dt = [], 1.0 / fps
+    for i in range(n):
+        out.append((floor.render((x, z, psi)), i * dt))
+        mid = psi + yaw_rate * dt / 2
+        x += speed_mps * dt * math.sin(mid)
+        z += speed_mps * dt * math.cos(mid)
+        psi += yaw_rate * dt
+    return out
+
+
+# ==== [C2] scattered reflections + closed loop with a moving camera head (gaze) ========================
+
+def scattered_reflections(img, rng, n=30, burnt=2, streaks=0.5):
+    """What the glossy floor looks like under ceiling lights and windows: many SMALL bright blobs and short streaks
+    in all directions (some crisp, some blurred), plus `burnt` big burnt-out patches (window reflections, 255).
+    Drawn on the floor part of the image (below the horizon of the current CAMERA). Returns the new image."""
+    h, w = img.shape[:2]
+    top = int(np.clip(CAMERA.horizon_v() + 8, 0, h - 40))
+    soft, crisp = np.zeros_like(img), img.copy()
+    for _ in range(n):
+        x, y = int(rng.integers(0, w)), int(rng.integers(top, h))
+        level = int(rng.integers(195, 256))
+        layer = soft if rng.random() < 0.5 else crisp
+        if rng.random() < streaks:
+            ang, length = rng.uniform(0, math.pi), rng.uniform(15, 70)
+            dx, dy = int(length / 2 * math.cos(ang)), int(length / 2 * math.sin(ang))
+            cv2.line(layer, (x - dx, y - dy), (x + dx, y + dy), (level,) * 3, int(rng.integers(2, 6)), cv2.LINE_AA)
+        else:
+            axes = (int(rng.integers(3, 16)), int(rng.integers(2, 10)))
+            cv2.ellipse(layer, (x, y), axes, float(rng.uniform(0, 180)), 0, 360, (level,) * 3, -1)
+    for _ in range(burnt):
+        x, y = int(rng.integers(0, w)), int(rng.integers(top, max(top + 1, (top + h) // 2)))
+        cv2.ellipse(soft, (x, y), (int(rng.integers(30, 70)), int(rng.integers(12, 30))), float(rng.uniform(-20, 20)),
+                    0, 360, (255, 255, 255), -1)
+    soft = cv2.GaussianBlur(soft, (0, 0), 2.5)
+    return np.maximum(crisp, soft)
+
+
+def run_with_head(path, tmp_path, start=(0.0, 0.0, 0.0), seconds=8.0, overrides=None, gaze=True, reflections=None,
+                  latency=0.12, frame_dt=0.05, seed=1):
+    """Closed loop like core._tick, with the camera head moved by the gaze controller (car/gaze.py).
+
+    Each frame is rendered with the camera turned the way the (simulated, slew-limited) servos pointed it when the
+    frame was taken, and perception gets `pose_at` from the servo history, as on the car. `reflections(img, rng)`
+    may add reflections to each frame (e.g. scattered_reflections). Returns run()'s dict plus the head trace."""
+    from dataclasses import replace
+
+    from car.camera_pose import ServoHistory, servo_to_pose
+    from car.gaze import GazeController
+
+    cfg = Config(str(tmp_path / "sim_head.json"))
+    cfg.set("vision_mode", "tape")
+    cfg.set("steer_mode", "servo")
+    cfg.set("cam_calib_tilt", cfg["line_tilt"])     # the sim camera (20 deg down) IS the line view
+    cfg.set("cam_calib_pan", cfg["line_pan"])
+    cfg.set("auto_gaze", bool(gaze))
+    for k, v in (overrides or {}).items():
+        cfg.set(k, v)
+    perception, pilot, head = Perception(cfg), PathFollower(), GazeController()
+    hist = ServoHistory()
+    lag = float(cfg["cam_servo_lag_s"])
+
+    def pose_at(ts):
+        a = hist.at(ts, lag)
+        return None if a is None else servo_to_pose(cfg, *a)
+
+    perception.pose_at = pose_at
+    rng = np.random.default_rng(seed)
+    vmax, wheelbase = float(cfg["car_speed_mps"]), float(cfg["wheelbase_cm"]) / 100.0
+    pan, tilt = float(cfg["line_pan"]), float(cfg["line_tilt"])
+    pan_t, tilt_t = pan, tilt
+    px, pz, psi = start
+    rx, rz = px - wheelbase * math.sin(psi), pz - wheelbase * math.cos(psi)
+    dt, t, next_frame = 0.02, 0.0, 0.0
+    pending, res, fid = [], None, 0
+    errs, states, speeds, ends, pans, tilts, gstates, clutter = [], [], [], None, [], [], [], []
+    hist.record(-1.0, pan, tilt)
+    while t < seconds:
+        if t >= next_frame:
+            pose = pose_at(t)
+            with using_camera(replace(CAMERA, yaw_deg=pose.yaw_deg, pitch_deg=pose.pitch_deg)):
+                frame = render(path, (px, pz, psi), False, rng)
+                if reflections is not None:
+                    frame = reflections(frame, rng)
+            pending.append((t + latency, perception.process(frame, t, fid)))
+            fid += 1
+            next_frame += frame_dt
+        while pending and pending[0][0] <= t:
+            res = pending.pop(0)[1]
+            clutter.append(res.clutter)
+        pilot.v_limit, pilot.limit_reason = None, ""          # (core: _watch_obstacles; no obstacle here)
+        head.limit_speed(pilot, cfg)
+        out = pilot.update(res, cfg, t, dt, False)
+        if out.stop:
+            states.append(out.state)
+            ends = t
+            break
+        aim = head.update(t, dt, cfg, auto=True, pilot=pilot, res=res, state=out.state, looking=False)
+        if aim is not None:
+            pan_t = float(np.clip(aim[0], cfg["cam_pan_min"], cfg["cam_pan_max"]))
+            tilt_t = float(np.clip(aim[1], cfg["cam_tilt_min"], cfg["cam_tilt_max"]))
+        step = 240.0 * dt                                      # core.CAM_SLEW_DEG_S
+        pan += float(np.clip(pan_t - pan, -step, step))
+        tilt += float(np.clip(tilt_t - tilt, -step, step))
+        hist.record(t, pan, tilt)
+        left = right = lift_stall(out.speed, float(cfg["min_drive"]))
+        v = left / 100.0 * vmax
+        delta = out.steer * math.radians(float(cfg["steer_max_deg"]))
+        omega = v * math.tan(delta) / wheelbase
+        mid = psi + omega * dt / 2
+        rx += v * math.sin(mid) * dt
+        rz += v * math.cos(mid) * dt
+        psi += omega * dt
+        px, pz = rx + wheelbase * math.sin(psi), rz + wheelbase * math.cos(psi)
+        pilot.observe(t, dt, cfg, left, right, out.steer)
+        errs.append(cross_track(path, (px, pz, psi)))
+        states.append(out.state)
+        speeds.append(v)
+        pans.append(pan)
+        tilts.append(tilt)
+        gstates.append(head.state)
+        t += dt
+    return dict(err=np.array(errs), states=states, speed=np.array(speeds), end_time=ends, pose=(px, pz, psi),
+                pan=np.array(pans), tilt=np.array(tilts), gaze=gstates, clutter=np.array(clutter))
+
+# ---- [B] the camera on its pan-tilt head (pose-aware geometry, calibration) ---------------------------------------
+# A "true head" is a dict of the real camera parameters (the ones the calibration must find):
+#   cam_pitch_deg (pitch at cam_calib_tilt), cam_calib_tilt, cam_tilt_gain, cam_calib_pan (straight ahead),
+#   cam_pan_gain, cam_hfov_deg, cam_height_cm (lens height at the reference pose), cam_lens_arm_cm, cam_pan_arm_cm.
+TRUE_HEAD = dict(cam_pitch_deg=30.0, cam_calib_tilt=120.0, cam_tilt_gain=1.1, cam_calib_pan=93.0, cam_pan_gain=-0.9,
+                 cam_hfov_deg=62.0, cam_height_cm=12.0, cam_lens_arm_cm=2.0, cam_pan_arm_cm=0.5)
+
+
+def head_camera(head, pan, tilt, width=640, height=480):
+    """Camera model of the true head with its servos at (pan, tilt) (car frame, lever arm included)."""
+    from car.camera_pose import camera_for_pose, servo_to_pose
+    return camera_for_pose(head, servo_to_pose(head, pan, tilt), width, height)
+
+
+def render_with(cam, path=None, strips=(), rng=None, colour=BEIGE, strip_len=0.9):
+    """Render the floor seen by `cam`: an optional tape path (N, 2) and tape strips lying ACROSS the floor at the
+    given distances (car frame, metres)."""
+    with using_camera(cam):
+        img = render(path if path is not None else straight()[:0], (0.0, 0.0, 0.0), False, rng, colour=colour)
+        for d in strips:
+            xs = np.arange(-strip_len / 2, strip_len / 2 + 1e-9, 0.01)
+            _draw_tape(img, np.stack([xs, np.full_like(xs, d)], 1), (0.0, 0.0, 0.0), TAPE_M, colour)
+    return img
+
+
+class HeadSim:
+    """Runs a CarCore without its threads: the control loop ticks every 20 ms (simulated time) and a frame is
+    rendered every `frame_dt` with the TRUE head pose the servos had `lag_s` before (the servo history core
+    records), processed by core's own Perception (so calibration probes run as in the vision thread)."""
+
+    def __init__(self, core, head, scene, frame_dt=0.1, lag_s=0.08, seed=0, t0=1000.0):
+        self.core, self.head, self.scene = core, head, scene
+        self.frame_dt, self.lag_s = frame_dt, lag_s
+        self.rng = np.random.default_rng(seed)
+        self.t, self.next_frame, self.fid = t0, t0, 0
+        core.link_ok = True
+
+    def true_camera(self, ts):
+        a = self.core.servo_hist.at(ts, self.lag_s)
+        pan, tilt = a if a is not None else (self.core.pan, self.core.tilt)
+        return head_camera(self.head, pan, tilt)
+
+    def step(self):
+        core = self.core
+        core.last_client = self.t
+        core._tick(self.t, 0.02)
+        if self.t >= self.next_frame:
+            frame = self.scene(self.true_camera(self.t), self.rng)
+            self.fid += 1
+            core.vision.result = core.vision.perception.process(frame, self.t, self.fid)
+            core.vision.frame = frame
+            self.next_frame += self.frame_dt
+        self.t += 0.02
+
+    def run(self, seconds=None, until=None, limit=60.0):
+        end = self.t + (seconds if seconds is not None else limit)
+        while self.t < end:
+            self.step()
+            if until is not None and until():
+                break
+        return self

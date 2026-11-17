@@ -46,6 +46,7 @@ import cv2
 import numpy as np
 
 from .geometry import CameraModel
+from .image_quality import measure as measure_quality
 from .line_detector import LineMeasurement
 from .preprocess import glare_map, gray_world
 
@@ -317,9 +318,10 @@ class TapeDetector:
             if len(rows) >= 4:
                 lo, hi = np.argmax(rows), np.argmin(rows)        # nearest bin, farthest bin
                 expect = (rows[lo] - hv) / max(rows[hi] - hv, 1.0)
-                if expect > 1.4:
-                    r = (np.median(thick[rows >= np.median(rows)]) /
-                         max(np.median(thick[rows < np.median(rows)]), 1.0))
+                near_half = rows >= np.median(rows)
+                if expect > 1.4 and near_half.any() and (~near_half).any():   # (both halves non-empty: no NaN)
+                    r = (np.median(thick[near_half]) /
+                         max(np.median(thick[~near_half]), 1.0))
                     rexp = math.sqrt(expect)    # halves: compare centres of the two halves
                     persp = float(np.clip(1 - abs(math.log(max(r, 0.2)) - math.log(rexp)) / math.log(rexp), -1, 1))
             thick_med = float(np.median(thick)) if len(thick) else 1.0
@@ -349,6 +351,8 @@ class TapeDetector:
             feats.update(extra, side=round(side, 2), vertical=float(vertical),
                          log_elong=round(math.log(max(elong, 1.0)), 3))
             score = self._learned_score(hand, feats)
+            if not math.isfinite(score):
+                continue          # a degenerate blob (e.g. one row): never let a NaN reach the pilot
             cnts, _ = cv2.findContours(mm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x0, y0))
             cands.append(Candidate(j, float(score), feats, max(cnts, key=cv2.contourArea) if cnts else None,
                                    (ys, xs)))
@@ -362,6 +366,7 @@ class TapeDetector:
         meas.scale = 1 / s
         if not cands or cands[0].score < c.min_score:
             self.prev_mask = None
+            self._quality(meas, loc, hsv, edges, glare, top, None, cands, None)
             return meas
         best = cands[0]
         self._remember_colour(best, cands, (H, W))
@@ -369,6 +374,7 @@ class TapeDetector:
         # tracking memory: slightly dilated mask of the tape
         self.prev_mask = cv2.dilate(tape.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
         meas.tape_mask = tape
+        self._quality(meas, loc, hsv, edges, glare, top, tape, cands, best)
         meas.contours = [(cc.contour * (1 / s)).astype(np.int32) for cc in cands
                          if cc.score >= c.min_score and cc.contour is not None]
 
@@ -486,6 +492,12 @@ class TapeDetector:
                 if -0.2 * H < v0 < ys.min():
                     self.h_est.append(float(v0))
         return meas
+
+    def _quality(self, meas, loc, hsv, edges, glare, top, tape, cands, best):
+        """[C2] image quality for the gaze controller: meas.clutter, meas.glare_frac (0..1), see image_quality.py."""
+        c = self.cfg
+        meas.clutter, meas.glare_frac, meas.quality = measure_quality(loc, hsv[..., 1], edges, glare, top,
+                                                                      c.contrast_min, c.s_max, tape, cands, best)
 
     # ------------------------------------------------------------------ learning
     def _colour_texture_width(self, img, hsv, L, mm, ring, win, contrast, rows, thick, cent):

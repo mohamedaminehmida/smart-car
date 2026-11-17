@@ -93,17 +93,18 @@ class LineDetector:
             return
         c = self.cfg
         self.cam = self.camera.for_size(w, h)
-        # do not ask for floor closer than what the camera actually sees
-        _, z_bottom = self.cam.pixel_to_ground(w / 2, h - 1)
-        z_bottom = float(z_bottom)
-        if not math.isfinite(z_bottom):
-            z_bottom = 0.0   # bottom row does not see the floor (camera pitch far too small)
+        # do not ask for floor closer than what the camera actually sees (with the head panned, the nearest floor
+        # in the bottom row is not at its centre: take the nearest of a few points)
+        _, zb = self.cam.pixel_to_ground(np.array([0.0, w / 2, w - 1.0]), np.full(3, h - 1.0))
+        zb = np.asarray(zb, float)
+        zb = zb[np.isfinite(zb) & (zb > 0)]
+        z_bottom = float(zb.min()) if zb.size else 0.0   # 0: bottom row does not see the floor (pitch far too small)
         self.z0 = max(c.z_range[0], z_bottom + 0.01)
         self.H, self.size = self.cam.birdseye_homography(c.x_range, (self.z0, c.z_range[1]), c.px_per_m)
         k = max(3, int(round(c.tophat_width_m * c.px_per_m)) | 1)
         self.k_tophat = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-        valid = cv2.warpPerspective(np.full((h, w), 255, np.uint8), self.H, self.size,
-                                    flags=cv2.INTER_NEAREST)
+        # seen = inside the picture AND in front of the lens (geometry.birdseye_valid)
+        valid = self.cam.birdseye_valid(c.x_range, (self.z0, c.z_range[1]), c.px_per_m).astype(np.uint8) * 255
         self.valid = cv2.erode(valid, np.ones((3, 3), np.uint8)) > 0
         self._size_cache = (w, h)
 

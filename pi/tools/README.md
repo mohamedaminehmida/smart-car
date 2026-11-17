@@ -58,3 +58,30 @@ python tools/obstacle_colour.py --source recordings/rec-....mp4
 
 Box the obstacles with the mouse in a few frames (Enter after each box, Esc for the next frame), then copy
 `models/obstacle_colour.npz` to the Pi.
+
+## Reports of recorded autopilot runs
+
+The car records every autopilot run (see the main README, "Recorded runs"). Download the zip from the console's
+**Sessions** card, then on a PC:
+
+```bash
+python tools/session_report.py ~/Downloads/sessions-20261120-101500.zip
+python tools/session_report.py recordings/sessions/20261120-101500_pursuit_s50 --svg
+```
+
+It writes `report.html` in each run's folder (and `index.html` comparing the runs when there are several). Plots use
+matplotlib when it is installed, else plain SVG; the pictures of the key moments need OpenCV. Every recorded
+`raw.mp4` is also good training material for `tape_label.py` (it is the plain camera, like the Rec button).
+
+## Comparing the following models in the simulator
+
+```bash
+python tools/bench_models.py                     # every model x 7 tracks x safety 20/50/80 (~25 min on 2 cores)
+python tools/bench_models.py --quick             # bird's-eye detector, safety 50 (a couple of minutes)
+python tools/bench_models.py --models hybrid,pursuit --tracks corner_r03,zigzag_90 --safety 50 --video videos/
+```
+
+It prints, per run, whether the car finished correctly (stopped at the real end of the line), the largest and rms
+sideways error, the mean speed, the time and the pilot's CPU time per tick, then a summary per model and safety level.
+`--video DIR` writes one mp4 per run (camera + detected / expected / predicted line, and a top view of the map) to
+compare the models by eye; `--json FILE` saves the numbers. Needs only numpy + OpenCV.

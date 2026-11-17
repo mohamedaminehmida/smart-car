@@ -9,13 +9,19 @@ import cv2
 from .camera import CameraSource
 from .config import Config, params_for_ui
 from .controller import AutoOutput, PathFollower, SteeringController, clamp, line_length
-from .drive import apply_balance, lift_stall, mix_differential
+from .drive import StartAssist, apply_balance, lift_stall, mix_differential
+from .gaze import GazeController
 from .kart import KartMode
 from .lights import COLORS, USER_MODES, Lights
+from .odometry import DriveCalibrator, VisualOdometry, telemetry as vodo_telemetry
 from .perception import Perception
+from .pilots import ModelBank
 from .ranging import ObstacleView, SonicSensor, fuse, sonic_coverage_m, speed_limit
+from .camera_pose import ServoHistory, servo_to_pose
+from .calibration import BIT as CALIB_BIT, Calibration
 from .sound import SONGS, Sound
 from .tracker import LineTracker, TrackResult
+from .session_log import SessionRecorder
 
 VIEWS = ("raw", "overlay", "mask", "pipeline")
 LINK_TIMEOUT_S = 0.8      # no message from the UI for this long = link lost
@@ -58,6 +64,7 @@ class Vision(threading.Thread):
         self._lock = threading.Lock()
         self._alive = True
         self._rec = None          # (cv2.VideoWriter, path, start time, frames, last write time)
+        self.sessions = None      # SessionRecorder, set by CarCore
 
     # -- recording the raw camera (training data for tools/tape_label.py) -------------------------------
     def start_recording(self, folder=REC_DIR):
@@ -115,6 +122,13 @@ class Vision(threading.Thread):
                 continue
             frame, ts, last_id = got
             t0 = time.time()
+            # === [A] hook: visual odometry on the new frame (Vision thread) ===
+            vodo = getattr(self, "vodo", None)            # set by CarCore ([A] init)
+            if vodo is not None:
+                try:
+                    vodo.process(frame, ts, self.perception)
+                except Exception as e:     # a speed-measurement bug must never stop the line detection
+                    print("odometry error:", repr(e))
             try:
                 res = self.perception.process(frame, ts, last_id)
             except Exception as e:  # a detector bug must not freeze the video: report "no line"
@@ -131,6 +145,9 @@ class Vision(threading.Thread):
                     print("obstacle error:", repr(e))
             self.result, self.frame = res, frame
             self._record(frame, t0)
+            # === [D] hook: autopilot session recorder gets (frame, res) here ===
+            if self.sessions is not None:
+                self.sessions.on_frame(frame, res, t0)     # never blocks: queues (or drops) the frame
             for view in VIEWS:
                 if self._subs[view]:
                     self._encode(view, frame, res, last_id)
@@ -198,6 +215,24 @@ class CarCore:
         self.pan_t = self.pan = float(self.cfg["cam_center_pan"])
         self.tilt_t = self.tilt = float(self.cfg["cam_center_tilt"])
         self.cam_vel = (0.0, 0.0, 0.0)  # dpan/s, dtilt/s, time received
+        # where the head was, so each frame is measured with the camera angles it was taken with
+        self.servo_hist = ServoHistory()
+        self.vision.perception.pose_at = self._camera_pose_at
+        # === [A] init ===
+        self.vodo = VisualOdometry(self.cfg)        # real ground speed from the camera (read-only for others)
+        self.vision.vodo = self.vodo                # fed by the vision thread
+        self.start_assist = StartAssist()           # static-friction kick / shimmy in _apply_motion
+        self.drive_cal = DriveCalibrator()          # (power %, measured m/s) -> car_speed_mps suggestion
+        # === [B] init ===
+        self.calib = Calibration(self)       # guided camera calibration (car/calibration.py)
+        # === [C1] init ===
+        self.models = ModelBank()          # the following models (car/pilots.py), sharing one line map
+        self.pilot = self.models.select(self.cfg)
+        # === [C2] init ===
+        self.gaze = GazeController()     # autopilot moves the camera head (car/gaze.py)
+        # === [D] init ===
+        self.sessions = SessionRecorder(self)     # autopilot runs -> pi/recordings/sessions/ (car/session_log.py)
+        self.vision.sessions = self.sessions
 
         self.events = deque(maxlen=30)
         self._event_id = 0
@@ -219,6 +254,7 @@ class CarCore:
         self.vision.stop()
         self.sonic.stop()
         self.vision.stop_recording()
+        self.sessions.close()
         self.camera.stop()
         self.sound.close()
         self.lights.close()
@@ -262,6 +298,11 @@ class CarCore:
                             "level": level, "rumble": rumble})
 
     # -- UI messages ---------------------------------------------------------
+    def _camera_pose_at(self, ts):
+        """CameraPose (yaw, pitch) the camera had at time ts, from the servo history (None if unknown)."""
+        a = self.servo_hist.at(ts, float(self.cfg["cam_servo_lag_s"]))
+        return None if a is None else servo_to_pose(self.cfg, *a)
+
     def handle(self, msg, cid=None):
         t = msg.get("t")
         if t == "estop":
@@ -271,6 +312,24 @@ class CarCore:
             return
         self.last_client = time.time()
         if t == "hb":
+            return
+        # === [A] messages (drive calibration from the visual odometry) ===
+        if t == "apply_drive_cal":
+            self._event(*self.drive_cal.apply(self.cfg))
+            return
+        # === [B] messages (calibration) ===
+        if self.calib.handle(msg):           # calib_* messages; keeps the car still while a step runs
+            return
+        # === [C1] messages (autopilot model / safety) ===
+        # === [C2] messages (gaze) ===
+        if t in ("cam", "cam_rate", "cam_preset"):
+            self.gaze.manual(time.time())   # the user moves the camera: the gaze leaves the head alone for a while
+        # === [D] messages (sessions) ===
+        if t == "session_mark":
+            if self.sessions.mark(msg.get("text") or "Marked from the console"):
+                self._event("mark", "Moment marked in the recorded run.")
+            else:
+                self._event("blocked", "Nothing to mark: no autopilot run is being recorded.", "warn")
             return
         if t == "drive":
             self.drive = {"throttle": clamp(_num(msg, "throttle"), -1, 1),
@@ -300,37 +359,12 @@ class CarCore:
             self.cfg.set("cam_center_pan", self.pan_t)
             self.cfg.set("cam_center_tilt", self.tilt_t)
             self._event("saved", "Current camera position is now the centre.")
-        elif t == "calibrate_pitch":
-            dist, v = _num(msg, "distance_cm"), _num(msg, "v", -1.0)
-            if not (5.0 <= dist <= 150.0 and 0.0 <= v <= 1.0):
-                self._event("blocked", "Enter the tape distance (5-150 cm) and click on the tape.", "warn")
-            else:
-                pitch = self.vision.perception.calibrate_pitch(v, dist / 100.0)
-                self.cfg.set("cam_pitch_deg", pitch)
-                self.cfg.set("cam_calib_tilt", self.tilt_t)
-                self.cfg.set("cam_calibrated", True)
-                self._event("saved", f"Camera angle calibrated: {pitch:.1f} deg below horizontal.")
         elif t == "ring_marks":
             try:
                 self.vision.perception.marks = [float(d) / 100.0 for d in msg.get("d_cm", [])][:2]
             except (TypeError, ValueError):
                 self.vision.perception.marks = []
-        elif t == "calibrate_geometry":
-            try:
-                marks = [(float(m["v"]), float(m["d_cm"]) / 100.0) for m in msg.get("marks", [])]
-            except (KeyError, TypeError, ValueError):
-                marks = []
-            solved = self.vision.perception.calibrate_geometry(marks) if len(marks) == 2 else None
-            if solved is None:
-                self._event("blocked", "Could not solve the camera geometry: check the lens height, the two distances, and "
-                            "that you clicked the nearer strip lower in the image than the farther one.", "warn")
-            else:
-                pitch, fov = solved
-                self.cfg.set("cam_pitch_deg", pitch)
-                self.cfg.set("cam_hfov_deg", fov)
-                self.cfg.set("cam_calib_tilt", self.tilt_t)
-                self.cfg.set("cam_calibrated", True)
-                self._event("saved", f"Camera calibrated: tilt {pitch:.1f} deg, field of view {fov:.0f} deg.")
+        # ("calibrate_pitch" / "calibrate_geometry" are handled by self.calib at the [B] hook)
         elif t == "record":
             if msg.get("on"):
                 path = self.vision.start_recording()
@@ -435,10 +469,14 @@ class CarCore:
             self.mode = "auto"
             self.sound.sfx("autopilot_on")
             self._event("auto", "Autopilot engaged.")
+            # === [D] hook: session starts ===
+            self.sessions.start(time.time())
         elif not on and self.mode == "auto":
             self.mode = "manual"
             self.sound.sfx("autopilot_off")
             self._event("auto", "Autopilot off.")
+            # === [D] hook: session ends (also when the pilot stops by itself: see _tick) ===
+            self.sessions.end("user")
 
     def _clamp_cam(self):
         c = self.cfg
@@ -488,10 +526,16 @@ class CarCore:
             # (Before: only "birdseye" got the path follower, so the default "tape" detector ran the old PID,
             # without speed plan, line memory or latency compensation.)
             pilot = self.ctrl if cfg["vision_mode"] == "simple" else self.pilot
+            # === [C1] hook: choose the following model (pilot) ===
+            # (Param auto_model; switching while driving keeps the map and the speed. A pilot put in by hand, e.g. a
+            # test double, is left alone.)
+            if pilot is not self.ctrl and self.models.owns(pilot):
+                pilot = self.pilot = self.models.select(cfg, now, getattr(self, "vodo", None))
             if self._look is None:
                 self._watch_obstacles(now, fresh)
             else:
                 self._look_step(now)
+            self.gaze.limit_speed(pilot, cfg)      # [C2] slower in the close-up (glare) view; min with the obstacle limit
             # while the head is raised the camera does not see the line: wait, steering kept
             out = pilot.update(fresh, cfg, now, dt, nitro) if self._look is None else \
                 AutoOutput(self.steer, 0.0, "checking", plan={})
@@ -544,8 +588,14 @@ class CarCore:
         self._apply_motion(target, steer_cmd, dt, nitro, diff)
         self.pilot.observe(now, dt, cfg, self.wheels[0], self.wheels[1], self.steer)   # dead-reckoning history
         self.kart.update(now, abs(self.speed), nitro, diff)
+        # === [B] hook: a running calibration step moves the head (manual mode only, never drives) ===
+        self.calib.tick(now)
+        # === [C2] hook: in auto mode the gaze controller sets pan_t / tilt_t here ===
+        self.gaze.step(self, now, dt)
         self._apply_camera(now, dt)
         self._update_lights(nitro)
+        # === [D] hook: per-tick telemetry for the session recorder ===
+        self.sessions.on_tick(now)      # also ends the session after any other disengage (end, lost, e-stop, link)
 
     # -- obstacles ---------------------------------------------------------------
     def _obstacle_view(self, now, res):
@@ -611,6 +661,7 @@ class CarCore:
 
     def _apply_motion(self, target, steer_cmd, dt, nitro, diff=False):
         cfg = self.cfg
+        # === [A] hook: start-up assist (static friction kick / shimmy) acts on the wheel commands below ===
         if self.estop or not self.link_ok:
             self.speed = 0.0
         else:
@@ -624,7 +675,6 @@ class CarCore:
             # Steering servo on SERVO1 turns the front wheels.
             sign = 1.0 if cfg["steer_reversed"] else -1.0
             angle = 90.0 + float(cfg["steer_trim"]) + sign * steer_cmd * float(cfg["steer_max_deg"])
-            self.hw.steer(round(angle * 4) / 4)
             if diff:
                 # Hold-to-drift (like a handbrake turn in a game): the two wheels ALSO run at different speeds on
                 # top of the servo, so the car turns much tighter, and spins on the spot when stopped.
@@ -644,6 +694,17 @@ class CarCore:
             left, right = mix_differential(v, s, float(cfg["turn_ratio"]), float(cfg["turn_floor"]))
             left, right = apply_balance(left, right, float(cfg["balance"]))
             left, right = lift_stall(left, min_drive), lift_stall(right, min_drive)
+        # === [A] start assist: kick the wheels out of static friction / shimmy (logic in drive.StartAssist) ===
+        now, servo, enabled = time.time(), cfg["steer_mode"] == "servo", not self.estop and self.link_ok
+        cmd_power = (left + right) / 2.0
+        left, right = self.start_assist.apply(dt, left, right, cfg, linked=servo and not diff, servo=servo,
+                                              enabled=enabled, moving=self.vodo.moving_at(now))
+        if servo:
+            self.hw.steer(round(self.start_assist.steer_angle(angle, cfg) * 4) / 4)
+        self.drive_cal.observe(now, cmd_power, steer_cmd, self.vodo.speed_at(now),
+                               assisted=self.start_assist.kicking or nitro or diff or not enabled)
+        if self.start_assist.alert:
+            self._event("stall", self.start_assist.pop_alert(), "warn", rumble=True)
         self.wheels = (left, right)
         if cfg["motor_reversed"]:
             left, right = -left, -right
@@ -658,6 +719,7 @@ class CarCore:
         step = CAM_SLEW_DEG_S * dt
         self.pan += clamp(self.pan_t - self.pan, -step, step)
         self.tilt += clamp(self.tilt_t - self.tilt, -step, step)
+        self.servo_hist.record(now, self.pan, self.tilt)
         pan = 180 - self.pan if self.cfg["cam_pan_reversed"] else self.pan
         tilt = 180 - self.tilt if self.cfg["cam_tilt_reversed"] else self.tilt
         self.hw.camera(round(pan * 2) / 2, round(tilt * 2) / 2)
@@ -703,12 +765,19 @@ class CarCore:
                       "visible_cm": round(r.visible_m * 100), "usable": self.line_usable,
                       "junction_cm": None if r.junction_m is None else round(r.junction_m * 100)},
             "plan": self.plan,
+            "autopilot": self.models.describe(self.cfg),     # [C1] following model + safety knob (web/autopilot.js)
             "line_ready": self.line_ready,
             "kart": self.kart.snapshot(),
+            # the geometry follows the head (pose-aware): it is only "off" when not calibrated, or when the head
+            # moved away from the calibration pose along an axis whose servo gain was never measured
             "calib_off": self.cfg["vision_mode"] != "simple"
                          and (not self.cfg["cam_calibrated"]
-                              or abs(self.tilt - float(self.cfg["cam_calib_tilt"])) > 2.5),
+                              or (abs(self.tilt - float(self.cfg["cam_calib_tilt"])) > 2.5
+                                  and not int(self.cfg["cam_calib_done"]) & CALIB_BIT["tilt_gain"])
+                              or (abs(self.pan - float(self.cfg["cam_calib_pan"])) > 2.5
+                                  and not int(self.cfg["cam_calib_done"]) & CALIB_BIT["pan_gain"])),
             "calib_known": bool(self.cfg["cam_calibrated"]),
+            "calib": self.calib.snapshot(),
             "fps": round(self.vision.fps, 1), "latency": round(self.vision.latency_ms),
             "proc_ms": round(self.vision.proc_ms, 1),
             "camera": self.camera.backend, "camera_error": self.camera.error,
@@ -716,6 +785,9 @@ class CarCore:
             "led": {"mode": self.lights.mode, "color": self.lights.color},
             "cfg_version": self.cfg.version,
             "rec": self.vision.recording(),
+            "session": self.sessions.status(),
             "obstacle": dict(self.obstacle.as_dict(), blocked=self.blocked, sonic_cm=self._sonic_cm()),
+            "vodo": vodo_telemetry(self.vodo, self.drive_cal, self.start_assist),     # [A]
             "events": list(self.events),
+            "gaze": self.gaze.snapshot(time.time()),     # [C2]
         }

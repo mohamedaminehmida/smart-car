@@ -8,13 +8,16 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
+import time
 from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from car import session_log
 from car.core import VIEWS, CarCore
 from car.hardware import Hardware, NullHardware
 
@@ -56,21 +59,40 @@ async def stream(view: str):
                              headers={"Cache-Control": "no-store"})
 
 
+def _dumps(obj):
+    """JSON for the console. Other modules may put numpy numbers in the snapshot: convert them instead of
+    letting one bad value kill the state stream (the console would then show a frozen car)."""
+    return json.dumps(obj, default=session_log._jsonable)
+
+
 @app.websocket("/ws")
 async def ws(sock: WebSocket):
     await sock.accept()
     cid = core.client_connected()
-    await sock.send_text(json.dumps(core.hello(cid)))
+    try:
+        await sock.send_text(_dumps(core.hello(cid)))
+    except Exception:
+        core.client_disconnected(cid)
+        return
     sent_cfg = core.cfg.version
 
     async def sender():
         nonlocal sent_cfg
-        while True:
-            await sock.send_text(json.dumps(core.snapshot()))
-            if core.cfg.version != sent_cfg:
-                sent_cfg = core.cfg.version
-                await sock.send_text(json.dumps({"t": "cfg", "cfg": core.cfg.as_dict()}))
-            await asyncio.sleep(1.0 / STATE_HZ)
+        try:
+            while True:
+                await sock.send_text(_dumps(core.snapshot()))
+                if core.cfg.version != sent_cfg:
+                    sent_cfg = core.cfg.version
+                    await sock.send_text(_dumps({"t": "cfg", "cfg": core.cfg.as_dict()}))
+                await asyncio.sleep(1.0 / STATE_HZ)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:      # broken socket, or a snapshot bug: close, the console reconnects by itself
+            print("ws sender stopped:", repr(e))
+            try:
+                await sock.close()
+            except Exception:
+                pass
 
     task = asyncio.create_task(sender())
     try:
@@ -79,13 +101,81 @@ async def ws(sock: WebSocket):
                 msg = json.loads(await sock.receive_text())
             except ValueError:
                 continue
-            if isinstance(msg, dict):
-                core.handle(msg, cid)
-    except WebSocketDisconnect:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("t") == "take_control":
+                # a watching console (another tab / laptop) asks to drive: it becomes the driver
+                if cid in core.clients:
+                    core.driver = cid
+                    core.last_client = time.time()
+                    core._event("driver", f"Console {cid} took control.")
+                continue
+            core.handle(msg, cid)
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         task.cancel()
         core.client_disconnected(cid)
+
+
+# -- autopilot sessions (car/session_log.py) ---------------------------------------------------------
+def _sessions_root():
+    rec = getattr(core, "sessions", None)
+    return rec.root if rec is not None else session_log.SESSIONS_DIR
+
+
+def _active_session():
+    rec = getattr(core, "sessions", None)
+    st = rec.status() if rec is not None else {}
+    return (st.get("active") or {}).get("name")
+
+
+def _zip_response(folders, filename):
+    return StreamingResponse(session_log.iter_zip(folders), media_type="application/zip",
+                             headers={"Content-Disposition": f'attachment; filename="{filename}"',
+                                      "Cache-Control": "no-store"})
+
+
+@app.get("/api/sessions")
+def sessions_list():
+    root = _sessions_root()
+    rec = getattr(core, "sessions", None)
+    return JSONResponse({"sessions": session_log.list_sessions(root, _active_session()),
+                         "status": rec.status() if rec is not None else None,
+                         "free_mb": None if session_log.free_mb(root) is None else round(session_log.free_mb(root))},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/sessions/download-all")
+def sessions_download_all(n: int = 5):
+    """The newest n finished sessions in one zip (the one being recorded is left out)."""
+    root, active = _sessions_root(), _active_session()
+    names = [s["name"] for s in session_log.list_sessions(root, active) if not s["active"]][:max(1, min(n, 50))]
+    if not names:
+        raise HTTPException(404, "no sessions recorded yet")
+    folders = [session_log.session_dir(root, x) for x in names]
+    return _zip_response([f for f in folders if f], f"sessions-{time.strftime('%Y%m%d-%H%M%S')}.zip")
+
+
+@app.get("/api/sessions/{name}/download")
+def sessions_download(name: str):
+    folder = session_log.session_dir(_sessions_root(), name)
+    if folder is None:
+        raise HTTPException(404, "no such session")
+    if name == _active_session():
+        raise HTTPException(409, "this session is still being recorded: stop the autopilot first")
+    return _zip_response([folder], f"{name}.zip")
+
+
+@app.delete("/api/sessions/{name}")
+def sessions_delete(name: str):
+    folder = session_log.session_dir(_sessions_root(), name)
+    if folder is None:
+        raise HTTPException(404, "no such session")
+    if name == _active_session():
+        raise HTTPException(409, "this session is still being recorded")
+    shutil.rmtree(folder, ignore_errors=True)
+    return {"deleted": name}
 
 
 class FreshFiles(StaticFiles):
@@ -109,10 +199,13 @@ def main():
     ap.add_argument("--camera", default="auto", choices=["auto", "picamera2", "opencv", "synthetic"])
     ap.add_argument("--https", action="store_true", help="serve over HTTPS (run scripts/gen_cert.sh first)")
     ap.add_argument("--config", default=os.path.join(HERE, "car_config.json"))
+    ap.add_argument("--sessions", default=None, help="folder for the autopilot sessions (default pi/recordings/sessions)")
     args = ap.parse_args()
 
     core = CarCore(args.config, NullHardware() if args.dev else Hardware(),
                    "synthetic" if args.dev else args.camera)
+    if args.sessions:
+        core.sessions.root = os.path.abspath(args.sessions)
     ssl = {}
     if args.https:
         ssl = {"ssl_keyfile": os.path.join(HERE, "certs", "key.pem"),

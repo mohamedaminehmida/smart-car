@@ -17,8 +17,10 @@ The original Freenove code is kept untouched in `Server/`, `Client/` and `mjpg-s
 | **Speed control** | Separate manual and autopilot speed sliders, adjustable while driving. **Nitro** (`Shift` / R1 / button) = full speed in both modes. The autopilot brakes *before* the bends it sees coming, speeds up gently afterwards, and slows down when the line is unsure. |
 | **Holes and corners** | Short holes in the tape (worn or missing pieces, up to 20 cm) are jumped; sharp corners are followed round; the car stops only where the tape really ends inside the picture. |
 | **Obstacles** | The kit's ultrasonic sensor ("radar") plus camera box detection, fused: the autopilot slows down, waits in front of an obstacle, and drives on when it is gone. A head-mounted sensor that looks at the floor raises the head to check what only the camera saw. |
+| **Recorded runs** | Every autopilot run is saved on the car (camera video, tracking view with a HUD, ~20 lines of data per second, events), from a second before it engages until it stops for any reason. Download the zip from the **Sessions** card; `pi/tools/session_report.py` turns it into a report with plots and pictures of the key moments. |
 | **Learns the tape** | A classifier trained on your own floor (record with **Rec**, label, train: `pi/tools/`), and a colour memory of the tape learned while driving (**Learn tape** re-learns it). |
 | **Camera orientation** | Pan/tilt servos from a 2-D pad, sliders, arrow keys or the right stick. Saves a "line view" preset. |
+| **Active camera (gaze)** | Optional (*Autopilot moves the camera*, camera card; off by default until tried on the car): in autopilot the head turns towards where the line is expected (bends seen coming, line memory), tilts down to look closer and slows the car when reflections clutter the picture (scattered bright blobs, burnt-out floor: `clutter` / `glare` shown under the toggle), and looks left and right when the line is lost. A manual camera move pauses it for 4 s. Needs the pose-aware camera geometry (`pi/car/gaze.py`, `pi/car/image_quality.py`). |
 | **Fail-safes** | Big STOP (`Space` / Circle) latches the motors off until re-armed; the car also stops if the browser connection drops, the tab freezes, the line is lost for too long, or the camera stalls. |
 | **PS4 controller** | Bluetooth DualShock 4 on your PC: analog triggers, stick steering, rumble on alarms. |
 | **Kart mode** | One checkbox turns the car into an arcade racer: 3-2-1-GO countdown with traffic-light LEDs, looping music that speeds up with the car, gear-shift blips, turbo jingle, an "item box" roulette when the autopilot starts, a spin-out when the line is lost and a finish fanfare with a chequered-flag LED at the end of the line. **Drift** (hold `X`): tyre screech, then blue and orange sparks that charge, and a boost fanfare when you release. `Space` or unticking switches it all off. |
@@ -98,7 +100,23 @@ over Bluetooth in Windows (hold **Share + PS** until the light bar flashes), the
 3. **Straight-line balance**: drive straight at moderate speed. If the car drifts right, move *Straight-line balance* to the right (+); if it drifts left, to the left. Motors are never identical, and the autopilot works much better once a straight line is straight.
 4. **Camera directions**: move the pad. If up/left is mirrored, tick *Reverse pan* / *Reverse tilt*.
 5. **Line view**: tilt the camera down until it sees the floor in front of the car (about 15-70 cm ahead, no horizon), then press *Save as Line view*.
-6. **Camera geometry** (Tuning, Geometry), needed because the detector measures in centimetres. Press **Calibrate angle** in the vision card: a window shows a side-view diagram of what to measure and a **live camera** with two **orange lines** at D1 and D2 (they move as you type the distances; the "Show D1 / D2 on the camera" box, or the **D1 · D2** button above the camera view, switches them on and off). Measure the *lens height* H with a ruler, lay two strips of tape across the floor at D1 (about 30 cm) and D2 (about 60 cm) from the point on the floor right under the lens, press **Start**, and click the middle of strip 1 then strip 2 in the camera view. The car solves its tilt and field of view from them. The orange lines are where the car *thinks* D1 and D2 are: before the calibration they can be off (a line outside the picture is reported with an arrow); afterwards they sit on the tape strips, and so do the blue 25 / 50 / 75 / 100 cm lines on the real distances. Redo it whenever the camera tilt moves: a red "camera moved" chip warns you.
+6. **Camera geometry** (guided, about 5 minutes), needed because the detector measures in centimetres, and because the
+   head moves (Centre / Line view, the pad, the automatic gaze): the car must know how the servos turn the camera so that
+   distances stay right whatever the head does (`pi/car/calibration.py`, `pi/car/camera_pose.py`). Press **Calibrate camera**
+   in the vision card. The window has a live camera (with the distance lines, the orange D1 / D2 lines and, in green, the
+   tape strips it finds) and small head buttons. The car never drives during the calibration; each step can be skipped
+   (the default stays) or run again:
+   1. *Lens height*: head at Line view, measure floor -> middle of the lens, **Save** (optionally the head's lever arms).
+   2. *Tilt + view*: two tape strips across the floor at D1 ~ 30 cm and D2 ~ 60 cm from the point under the lens,
+      **Run**: the head turns straight ahead, the car finds the strips and solves tilt + field of view (or click them).
+   3. *Tilt gain* (strips still there), **Run**: the head tilts +/-12 deg and the strips are measured again.
+   4. *Straight ahead*: strips away, car on a straight tape pointing along it, **Run**: finds the pan that looks along the car.
+   5. *Pan gain* (same tape), **Run**: the head pans +/-20 deg; the tape's turn gives the gain (sign included).
+   6. *Servo lag* (optional), **Run**: the head steps four times and the car times when the picture moves.
+   7. *Check*, **Run**: five head poses; the tape must stay within 1.5 cm / 3 deg (and its measured width match).
+   Move the head with the buttons and watch: the blue distance lines and the tape's numbers stay put. Ticking
+   *Reverse pan / tilt* later converts the calibration automatically. A red chip warns only if the camera was never
+   calibrated, or the head moved along an axis whose gain was not measured.
 7. **Speed of the car**: drive 1 m at 100 % and time it, then enter it as *Car speed at 100 % power* (Tuning, Autopilot). Also check *Distance between the two front wheels*. These turn the pilot's plans into real speeds (latency compensation, sideways-acceleration limit).
 8. **Focus** (Camera Module 3): sharpness is fixed at start-up from *Focus*; 5 dioptres is about 20 cm. Lower *Exposure compensation* (EV) if reflections are burnt out.
 9. **Test the vision first**, car on blocks: put the tape under it and open the *Pipeline* view. Panel 4 (mask) must show only the tape, panel 5 the line in metres. If the tape is missed, lower *Tape contrast needed*; if reflections get in, check the tape width setting.
@@ -149,11 +167,139 @@ The pilot has far fewer knobs than a PID because the geometry does most of the w
 | Brakes too late / too hard for bends | Lower **Planned braking**; lower **Max sideways acceleration** |
 | Too slow to get back to speed | Raise **Speeding up** |
 | Stops for a stain on the floor | Check the sensor is enabled; with a fixed sensor set **Where the sensor is mounted** = fixed |
-| Metric values look wrong (distances, angles) | Redo **Calibrate angle**, check *Lens height* and *Field of view* |
+| Metric values look wrong (distances, angles) | Run **Calibrate camera**, step 7 *Check*: if the tape moves when the head moves, redo the gain steps; check *Lens height* and *Field of view* |
 
 With the *simple* detector the old PID gains (Kp, Kd, Kh...) apply instead.
 
+### Autopilot models and the safety knob (autopilot v3, November 2026)
+
+Several ways of following the same line can be chosen live in the Drive card (**Following model**, Param `auto_model`),
+even while driving, so they can be compared on the track and in the simulator. All of them share **one map of the
+line** (`pi/car/linemap.py`), so the camera's small view is not the only thing the car knows:
+
+* every detection is placed in the odometry frame (wheel commands, or the visual odometry's measured speed when it
+  has one) and **fused** with what was seen before: where they overlap, the map's position is averaged with the new
+  one and its confidence grows; the far, less precise part of a detection and points inside a jumped hole count less;
+* a detection far from the map (a reflection) is **rejected**; after several in a row a long line may take over; the
+  tail of a detection that wanders off the map (the tracer jumped onto a glare streak) is cut off;
+* the line under the car (the ~19 cm blind zone) and behind is **remembered**, and slowly forgotten;
+* beyond what was seen, the line is **predicted** along its last direction and curvature (orange dashes in the Path
+  planner card): a bend seen starting far away is expected, and the camera head ([C2] gaze) looks there;
+* a short piece of tape before a hole that "ends in the picture" no longer stops the car when the map has already
+  seen the tape going on beyond the hole.
+
+| Model | How it steers | Speed | Best for |
+|---|---|---|---|
+| **hybrid** (default) | predictive steering on smooth line; pure pursuit takes over (smoothly) in a bend tighter than 40 cm radius, when the tape leaves the view with little seen ahead, or when the plan is poor | from the plan | everything: the best of the benchmark below |
+| **predictive** | light sampling MPC: ~100 two-piece steering profiles (then 3 speeds for the best 3) simulated over at least 40 cm of travel with the bicycle model and the servo rate, scored against the map (sideways error of the rear wheel, front axle and bottom of the camera view, heading, staying on the known line, keeping the line in view, smoothness, sideways acceleration, progress) | chosen jointly with the steering | smooth tracks |
+| **stanley** | front-axle cross-track + heading error (Stanley), curvature feed-forward, 0.2 s preview | slows when off the line | precise on straights and holes |
+| **pursuit** | the previous autopilot (pure pursuit + speed plan), unchanged at 50 % safety | speed plan | reference |
+| **cautious** | pure pursuit on the map, safety at least 80 %; **stops and looks** when unsure (rejected detections, low confidence, glare), and drives on after 3 confident detections | slow | very bad lighting |
+
+**Safety / speed** (Param `auto_safety`, slider "Safe ... Fast" in the Drive card, which also shows the resulting
+cruise speed): one knob for how carefully every model drives. 50 % = exactly the values tuned above; the effective
+values are in `plan["safety"]` and the session logs. `pi/car/safety.py`, `safety_profile()`:
+
+| Effective value | from Param | 0 % (fast) | 50 % | 100 % (safe) |
+|---|---|---|---|---|
+| cruise speed | Autopilot speed | x 1.30 | x 1 | x 0.45 |
+| sideways acceleration in bends | Max sideways acceleration | x 1.35 | x 1 | x 0.55 |
+| planned braking for bends | Planned braking | x 1.30 | x 1 | x 0.60 |
+| speeding up | Speeding up | x 1.30 | x 1 | x 0.60 |
+| braking to stop within the seen line | - | 1.3 m/s2 | 1.0 | 0.6 m/s2 |
+| look-ahead growth | Look-ahead growth | x 1.10 | x 1 | x 0.85 |
+| corner cutting allowed | Corner cutting allowed | x 1.40 | x 1 | x 0.60 |
+| min. detection confidence | Min. line confidence | - 0.10 | + 0 | + 0.20 |
+| shortest line accepted | Shortest line segment accepted | x 0.85 | x 1 | x 1.40 |
+| plausibility gate (map vs detection) | - | 11 cm + 40 cm/s | 8 + 30 | 5 cm + 20 cm/s |
+| rejections before a new line takes over | - | 3 | 4 | 6 |
+| how long to drive on memory | Stop if line lost for | x 1.30 | x 1 | x 0.50 |
+| how fast on memory | - | x 0.85 | x 0.70 | x 0.45 |
+| speed factor at the lowest confidence | - | x 0.80 | x 0.65 | x 0.40 |
+| line predicted beyond what was seen | - | 40 cm | 30 cm | 20 cm |
+| map memory fades over | - | 4 s | 3 s | 2 s |
+| "stop and look" below confidence (cautious) | - | 0.25 | 0.35 | 0.50 |
+
+**Compare them**: `cd pi && python tools/bench_models.py` drives every model over simulated tracks (straight with
+holes, S-bend, 30 cm radius bend, two 90 degree corners, glare, a second whiter line beside the tape, faster cruise) at
+safety 20 / 50 / 80 and prints the table below; `--video DIR` writes one mp4 per run (camera image with the detected
+tape and the expected / predicted line, plus a top view of the true tape, the map, the prediction and the target).
+`--quick` is a one-minute check. On the car, the session recorder keeps `auto_model` / `auto_safety` with each run.
+
+Simulator results (`tools/bench_models.py`, tape detector, servo steering, `car_speed_mps` 0.5 = cruise 0.17 m/s at 50 %, 1.0 m/s and 60 % on *fast*). Per track at 50 % safety: finished?, max / rms sideways error of the front axle, mean speed, time to the end:
+
+| track (safety 50) | hybrid | predictive | stanley | pursuit | cautious |
+|---|---|---|---|---|---|
+| straight_holes | ok 3.0/0.9 cm, 0.17 m/s, 16.6 s | ok 3.0/1.3 cm, 0.17 m/s, 16.7 s | ok 3.0/0.6 cm, 0.17 m/s, 16.7 s | ok 3.0/0.8 cm, 0.17 m/s, 17.0 s | ok 3.0/0.7 cm, 0.12 m/s, 24.5 s |
+| s_curve | ok 3.2/1.8 cm, 0.17 m/s, 15.4 s | ok 4.5/2.8 cm, 0.14 m/s, 18.3 s | ok 3.1/1.9 cm, 0.10 m/s, 26.8 s | ok 3.2/2.0 cm, 0.15 m/s, 16.7 s | ok 3.0/1.9 cm, 0.09 m/s, 27.6 s |
+| corner_r03 | ok 4.8/1.8 cm, 0.17 m/s, 11.9 s | ok 5.8/2.4 cm, 0.16 m/s, 13.0 s | ok 7.0/3.7 cm, 0.14 m/s, 13.9 s | ok 4.9/2.0 cm, 0.16 m/s, 12.8 s | ok 4.7/1.9 cm, 0.11 m/s, 18.7 s |
+| zigzag_90 | ok 9.2/3.3 cm, 0.15 m/s, 10.2 s | ok 13.9/5.8 cm, 0.14 m/s, 10.6 s | ok 9.1/3.4 cm, 0.13 m/s, 11.8 s | ok 9.7/3.5 cm, 0.14 m/s, 11.1 s | ok 8.6/3.0 cm, 0.10 m/s, 14.5 s |
+| glare | ok 1.9/1.1 cm, 0.15 m/s, 12.8 s | ok 3.6/2.1 cm, 0.15 m/s, 13.1 s | ok 3.5/1.5 cm, 0.12 m/s, 16.1 s | ok 2.1/1.4 cm, 0.17 m/s, 11.9 s | ok 2.0/1.3 cm, 0.07 m/s, 27.0 s |
+| distractor | ok 1.3/0.8 cm, 0.14 m/s, 15.3 s | ok 2.2/1.5 cm, 0.14 m/s, 15.5 s | ok 2.7/1.1 cm, 0.13 m/s, 17.2 s | ok 1.5/1.0 cm, 0.17 m/s, 12.8 s | ok 1.4/0.9 cm, 0.10 m/s, 21.8 s |
+| fast | ok 3.4/1.8 cm, 0.55 m/s, 6.9 s | ok 3.5/2.2 cm, 0.54 m/s, 7.0 s | ok 9.7/5.5 cm, 0.45 m/s, 8.6 s | ok 1.5/1.0 cm, 0.54 m/s, 7.3 s | ok 1.6/1.0 cm, 0.40 m/s, 9.7 s |
+
+All tracks, per model and safety level (105 runs, every one finished correctly):
+
+| model | safety | finished | worst max err (cm) | mean rms err (cm) | mean speed (m/s) | total time (s) |
+|---|---|---|---|---|---|---|
+| hybrid | 20 | 7/7 | 9.4 | 1.66 | 0.256 | 73.2 |
+| hybrid | 50 | 7/7 | 9.2 | 1.64 | 0.216 | 89.1 |
+| hybrid | 80 | 7/7 | 9.3 | 1.64 | 0.144 | 138.0 |
+| predictive | 20 | 7/7 | 13.9 | 2.54 | 0.250 | 74.6 |
+| predictive | 50 | 7/7 | 13.9 | 2.59 | 0.205 | 94.2 |
+| predictive | 80 | 7/7 | 13.7 | 2.63 | 0.142 | 137.5 |
+| stanley | 20 | 7/7 | 8.5 | 2.71 | 0.224 | 83.9 |
+| stanley | 50 | 7/7 | 9.7 | 2.53 | 0.177 | 111.1 |
+| stanley | 80 | 7/7 | 9.3 | 2.04 | 0.127 | 143.8 |
+| pursuit | 20 | 7/7 | 9.6 | 1.61 | 0.248 | 75.9 |
+| pursuit | 50 | 7/7 | 9.7 | 1.67 | 0.213 | 89.6 |
+| pursuit | 80 | 7/7 | 8.9 | 1.69 | 0.142 | 138.4 |
+| cautious | 20 | 7/7 | 8.6 | 1.53 | 0.141 | 143.8 |
+| cautious | 50 | 7/7 | 8.6 | 1.53 | 0.141 | 143.8 |
+| cautious | 80 | 7/7 | 8.6 | 1.53 | 0.141 | 143.8 |
+
+Reading it: **hybrid** is the default because it has the smallest worst-case error and the shortest total time; it is the most precise in S-bends, glare and next to a distractor line, and as good as pursuit in the sharp corners (where it hands over to pursuit; the slow cautious model is a little closer there). **pursuit** is a close second and stays the most precise at high speed (*fast*); **stanley** is the most precise on straights with holes but weaves at high speed; the standalone **predictive** cuts sharp corners the most; **cautious** is ~40 % slower and never fails. The safety knob lowers the speed of every model monotonically (cautious always runs at 80 % or more); in the simulator the errors change little with it, the real gain is on the real floor (stricter acceptance of detections, shorter driving on memory). Cost per 20 ms tick on the dev PC: hybrid 2.4 ms mean / 4.4 ms on re-plan ticks, predictive 2.1 / 4.0, pursuit 0.9, stanley and cautious 0.7 (Pi 4: about 3x).
+
 Settings are saved automatically to `pi/car_config.json` (not committed: it is specific to your car).
+## Recorded runs (sessions)
+
+Each time the autopilot engages, the car records the run in `pi/recordings/sessions/<date-time>_<model>_s<safety>/`
+until the autopilot stops (by you, end of the line, line lost, emergency stop or lost connection):
+
+| File | What |
+|---|---|
+| `meta.json` | start time, every setting, model, safety, software versions |
+| `telemetry.jsonl` | ~20 lines per second: state, speed, steering, wheels, the plan (target, speed, what limits it, delay), the detection (found, confidence, offset, angle, line length, holes, clutter, glare, camera angles), camera head, obstacle, odometry and gaze when present |
+| `events.jsonl` | engaged, state changes (follow, search ...), obstacles, line lost, marks (`N` key or *Mark moment*), end |
+| `raw.mp4`, `overlay.mp4` | the camera, and the Tracking view with a HUD (time, state, model, speed, steering, speed limit), 10 fps |
+| `summary.json` | duration, how it ended, mean / max speed, mean / max offset, time searching, steering reversals, frames dropped |
+
+The recording never slows the driving: the control loop and the vision only hand frames to a background writer, and
+frames are dropped (and counted) when the SD card is too slow. Videos stop when less than 300 MB are free, and only
+the newest 20 runs are kept (Tuning, Sessions). In the **Sessions** card: download one run or the last five as a zip,
+delete runs, switch the recording off. To analyse, on a PC:
+
+```bash
+python pi/tools/session_report.py sessions-20261120-101500.zip      # -> sessions-..._report/index.html
+```
+
+The report has plots against time (speed and planned speed, steering, line offset, confidence / clutter / glare, state),
+pictures of the key moments (start, each time the line was lost, obstacles, marks, end), the events, and the settings
+that differ from the defaults. With several runs, `index.html` compares them (model, safety, speed, offset).
+
+## Test protocol (what to record and send back)
+
+Run these on the real track after updating the car. Every autopilot run is recorded automatically.
+
+1. **Calibrate** (Calibrate camera, all 7 steps, ~10 min). Without it, gaze and distances are wrong as soon as the head moves.
+2. **Start-up**: wheels on the floor, manual speed 20 %, press `W` once: the car must start (kick) and then roll slowly.
+   If it stalls, raise *Min. motor power*; if it lurches too much, lower *Start kick power*.
+3. **Same track, every model** at safety 50 % (Drive card): hybrid, pursuit, predictive, stanley, cautious. Gaze off.
+4. **Safety knob**: the best model at 20 / 50 / 80 %.
+5. **Gaze**: the best model with *Autopilot moves the camera* on, then with a lot of light / reflections.
+6. In each run, press `N` when something goes wrong (marks the moment).
+7. Sessions card → **Download last 5** (repeat) and send us the zips; `pi/tools/session_report.py` makes the report.
+
 ## Controls
 
 | Action | Keyboard | PS4 |
@@ -169,6 +315,7 @@ Settings are saved automatically to `pi/car_config.json` (not committed: it is s
 | Speed − / + (current mode) | `[` / `]` | D-pad down / up |
 | **Differential steering** (hold); in kart mode this is the **drift** | `X` | ✕ Cross |
 | Horn / stop music | `H` / `M` | L1 / Square |
+| Mark this moment in the recorded run | `N` | |
 | Switch vision view | `1` `2` `3` `4`, `F` fullscreen | D-pad left / right |
 
 ## Repository layout
@@ -186,16 +333,20 @@ pi/
     obstacles.py       camera obstacle detector (boxes / learned colour), size in cm
     ranging.py         ultrasonic sensor thread, sensor coverage, sensor + camera fusion
     controller.py      PathFollower (pure pursuit + speed plan) and the simple PID
+    linemap.py         shared map of the line: odometry, fusion of detections, outliers, memory, prediction
+    pilots.py          the following models (hybrid, predictive, stanley, pursuit, cautious) + ModelBank
+    safety.py          the safety / speed knob: auto_safety -> effective autopilot parameters
     core.py            vision thread, 50 Hz control loop, safety rules, UI messages
     hardware.py        I2C shield (motors, servos, buzzer, LED)
     camera.py          Picamera2 / OpenCV frame source
     sound.py lights.py buzzer songs, effects and mixer; RGB LED patterns
     kart.py            kart mode: countdown, drift sparks, boost, themed lights
     config.py          all tunables, persisted as JSON
+    session_log.py     records every autopilot run (video, telemetry, events, summary) in the background
   web/                 the console (plain HTML / CSS / JS, no build step)
-  tools/               run on a PC: label + train the tape detector, learn the obstacle colour (see tools/README.md)
+  tools/               run on a PC: label + train the tape detector, learn the obstacle colour, session reports (see tools/README.md)
   models/              trained models copied to the Pi (tape_model.json, obstacle_colour.npz); optional
-  recordings/          camera recordings made with the Rec button
+  recordings/          camera recordings made with the Rec button; sessions/ = the recorded autopilot runs
   tests/               pytest: tracker, closed-loop steering, holes, corners, obstacles, learning, sound
 scripts/               Pi setup, run, HTTPS certificate, optional systemd unit
 docs/                  extra documentation
@@ -244,7 +395,8 @@ power switch within reach. Nitro removes the autopilot speed limit; the car can 
 - [ ] Avoid-and-return-to-line around an obstacle
 - [ ] Rear camera: follow the user (to be redone)
 - [ ] Colour cone detection for the slalom challenge
-- [ ] Run logging, auto-calibration of the threshold, mobile layout
+- [x] Run logging (recorded autopilot sessions + PC report), mobile layout
+- [ ] Auto-calibration of the threshold
 
 ## Use of AI tools
 

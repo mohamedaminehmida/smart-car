@@ -4,12 +4,21 @@ Two detectors share one result type:
   * "birdseye": Aymen's metric detector (line_detector.py). The floor is warped into a top view,
     a white top-hat removes reflections, and the line comes out in centimetres and degrees.
   * "simple": the plain threshold tracker (tracker.py), no camera geometry needed.
+
+Pose-aware (November 2026): the camera sits on a pan-tilt head that the user (and the gaze controller) moves while
+driving. Every frame is measured with the camera model of the pose the head had when the frame was taken
+(`pose_at(ts)`, from the servo history in core.py), so offsets, distances, the path and obstacles stay in the CAR
+frame (X right, Z ahead, origin on the floor under the lens at the reference pose) whatever the head does.
+What depends on the pose is updated cheaply: the tape detector gets the new camera every frame (its colour memory
+is kept; its image-space tracking mask is moved with the head, or dropped after a big move), the bird's-eye
+homography is rebuilt only when the head moved by more than POSE_REBUILD_DEG.
 """
 import math
 
 import cv2
 import numpy as np
 
+from .camera_pose import camera_for_pose, reference_pose
 from .geometry import CameraModel, calibrate_pitch
 from .line_detector import LineConfig, LineDetector
 from .tape_detector import TapeConfig, TapeDetector
@@ -25,17 +34,21 @@ GEOMETRY_KEYS = ("cam_hfov_deg", "cam_height_cm", "cam_pitch_deg", "tape_width_c
                  "view_far_cm")
 
 
-def solve_pitch_fov(height_m, frame_w, frame_h, marks):
+def solve_pitch_fov(height_m, frame_w, frame_h, marks, yaw_deg=0.0):
     """Camera tilt and field of view from two tape strips on the floor.
 
-    marks: [(image_row_in_pixels, distance_m), (image_row, distance_m)], the distance being measured on the floor from
-    the point right under the lens. A floor point at distance Z is seen at a depression angle atan(H / Z) below the
-    horizontal, and its image row v is atan((v - cy) / fy) below the optical axis, so
+    marks: [(image_row_in_pixels, distance_m), (image_row, distance_m)] (or (column, row, distance_m)), the distance
+    being measured on the floor, along the car, from the point right under the lens. With the head looking straight
+    ahead a floor point at distance Z is seen at a depression angle atan(H / Z) below the horizontal, and its image
+    row v is atan((v - cy) / fy) below the optical axis, so
         atan(H / Z) = tilt + atan((v - cy) / fy).
     Two strips give two such equations for the two unknowns (tilt, fy). The height H must be measured.
-    Returns (pitch_deg, hfov_deg), or None when the marks cannot be right."""
-    (v1, z1), (v2, z2) = sorted(marks, key=lambda m: m[1])      # near strip first
-    if not (z1 > 0.02 and z2 > z1 and v1 > v2):                  # the farther strip must be higher in the image
+    When the head is panned (yaw_deg != 0) a strip across the car is slanted in the picture: the straight-ahead
+    solution is then refined (Newton) with the column of each mark. Returns (pitch_deg, hfov_deg), or None when the
+    marks cannot be right."""
+    marks = [(frame_w / 2.0, m[0], m[1]) if len(m) == 2 else tuple(m) for m in marks]
+    (u1, v1, z1), (u2, v2, z2) = sorted(marks, key=lambda m: m[2])      # near strip first
+    if not (z1 > 0.02 and z2 > z1 and v1 > v2):                          # the farther strip must be higher in the image
         return None
     cy = frame_h / 2.0
     wanted = math.atan(height_m / z1) - math.atan(height_m / z2)
@@ -51,10 +64,49 @@ def solve_pitch_fov(height_m, frame_w, frame_h, marks):
         lo, hi = (mid, hi) if gap(lo) * gap(mid) > 0 else (lo, mid)
     fy = (lo + hi) / 2.0
     pitch = math.degrees(math.atan(height_m / z1) - math.atan((v1 - cy) / fy))
+    if abs(yaw_deg) > 0.05:
+        pitch, fy = _refine_with_yaw(height_m, frame_w, frame_h, [(u1, v1, z1), (u2, v2, z2)], yaw_deg, pitch, fy)
+        if pitch is None:
+            return None
     hfov = math.degrees(2.0 * math.atan((frame_w / 2.0) / fy))
     if not (0.0 <= pitch <= 85.0 and 30.0 <= hfov <= 130.0):
         return None
     return pitch, hfov
+
+
+def _refine_with_yaw(height_m, w, h, marks, yaw_deg, pitch, fy):
+    """Newton iterations on (pitch, fy) so that each mark's floor distance Z equals its measured distance."""
+    us = np.array([m[0] for m in marks], float)
+    vs = np.array([m[1] for m in marks], float)
+    zs = np.array([m[2] for m in marks], float)
+
+    def resid(x):
+        cam = CameraModel(width=w, height=h, hfov_deg=math.degrees(2 * math.atan(w / 2.0 / x[1])),
+                          height_m=height_m, pitch_deg=x[0], yaw_deg=yaw_deg)
+        _, Z = cam.pixel_to_ground(us, vs)
+        return np.asarray(Z, float) - zs
+
+    x = np.array([pitch, fy], float)
+    for _ in range(30):
+        r = resid(x)
+        if not np.all(np.isfinite(r)):
+            return None, None
+        if np.max(np.abs(r)) < 1e-7:
+            break
+        J = np.empty((2, 2))
+        for k, step in enumerate((1e-4, 1e-2)):
+            dx = np.zeros(2)
+            dx[k] = step
+            J[:, k] = (resid(x + dx) - r) / step
+        try:
+            delta = np.linalg.solve(J, -r)
+        except np.linalg.LinAlgError:
+            return None, None
+        x = x + np.clip(delta, (-5.0, -200.0), (5.0, 200.0))
+        if not (60.0 < x[1] < 5000.0):
+            return None, None
+    r = resid(x)
+    return (float(x[0]), float(x[1])) if np.all(np.isfinite(r)) and np.max(np.abs(r)) < 1e-4 else (None, None)
 
 
 def _fit(img, w=640, h=480):
@@ -71,6 +123,11 @@ def _fit(img, w=640, h=480):
 
 
 class Perception:
+    POSE_AWARE = True          # each frame is measured with the head pose it was taken with (other modules check it)
+    POSE_REBUILD_DEG = 0.2     # bird's-eye homography / obstacle camera rebuilt when the head moved more than this
+    TRACK_SHIFT_DEG = 0.3      # tape detector: its tracking mask is moved with the head beyond this ...
+    TRACK_RESET_DEG = 3.0      # ... and forgotten beyond this (the image changed too much to trust it)
+
     def __init__(self, cfg):
         self.cfg = cfg
         self.simple = LineTracker()
@@ -85,25 +142,53 @@ class Perception:
         self._obs_track = None       # (distance m, hits, time) of the nearest obstacle on the path
         self._tape_model = None      # TapeClassifier once loaded, False when there is no model file
         self.frame_size = (640, 480)
+        # pose_at(ts) -> CameraPose or None: the camera's yaw / pitch when the frame was taken (set by core from
+        # the servo history). Used by camera_model() so pixels map to the floor correctly while the head moves.
+        self.pose_at = None
+        self.pose = None             # CameraPose of the last processed frame
+        self.probe = None            # probe(frame, res): calibration measurements, run in the vision thread
+        self.calib_draw = None       # calib_draw(img, res): calibration overlay on the camera views
 
     # -- camera geometry ---------------------------------------------------------------
-    def camera_model(self, w=None, h=None):
-        c = self.cfg
-        w, h = w or self.frame_size[0], h or self.frame_size[1]
-        return CameraModel(width=w, height=h, hfov_deg=float(c["cam_hfov_deg"]),
-                           height_m=float(c["cam_height_cm"]) / 100.0, pitch_deg=float(c["cam_pitch_deg"]))
+    def frame_pose(self, ts):
+        """Head pose when a frame was taken: from the servo history (core), else the reference pose."""
+        pose = None
+        if self.pose_at is not None and ts is not None:
+            try:
+                pose = self.pose_at(ts)
+            except Exception as e:      # a bad history must never stop the vision
+                print("pose error:", repr(e))
+        return pose if pose is not None else reference_pose(self.cfg)
 
-    def calibrate_pitch(self, v_frac, distance_m):
-        """Camera angle from one floor mark at a known distance (v_frac = image row, 0 top .. 1 bottom)."""
+    def camera_model(self, w=None, h=None, pose=None):
+        """Camera model at `pose` (default: the pose of the last processed frame, else the reference pose)."""
+        w, h = w or self.frame_size[0], h or self.frame_size[1]
+        pose = pose or self.pose or reference_pose(self.cfg)
+        return camera_for_pose(self.cfg, pose, w, h)
+
+    def calibrate_pitch(self, v_frac, distance_m, u_frac=0.5):
+        """Camera angle (at the current head pose) from one floor mark at a known distance.
+        v_frac / u_frac = image row / column of the click, 0 top/left .. 1 bottom/right."""
         cam = self.camera_model()
-        return calibrate_pitch(cam, v_frac * (cam.height - 1), distance_m)
+        return calibrate_pitch(cam, v_frac * cam.height - 0.5, distance_m, u_frac * cam.width - 0.5)
 
     def calibrate_geometry(self, marks):
-        """marks: [(image_row_fraction 0..1, distance_m)] x 2 -> (pitch_deg, hfov_deg) or None."""
+        """marks: [(image_row_fraction 0..1, distance_m)] or [(column_fraction, row_fraction, distance_m)] x 2
+        -> (pitch_deg at the current head pose, hfov_deg) or None."""
         w, h = self.frame_size
-        return solve_pitch_fov(float(self.cfg["cam_height_cm"]) / 100.0, w, h, [(v * h, d) for v, d in marks])
+        px = [(0.5 * w - 0.5, m[0] * h - 0.5, m[1]) if len(m) == 2 else (m[0] * w - 0.5, m[1] * h - 0.5, m[2])
+              for m in marks]
+        yaw = (self.pose or reference_pose(self.cfg)).yaw_deg
+        return solve_pitch_fov(float(self.cfg["cam_height_cm"]) / 100.0, w, h, px, yaw)
 
-    def _detector(self):
+    @staticmethod
+    def _cam_moved(a, b, tol_deg):
+        """Has the camera changed enough to rebuild what was computed from it?"""
+        return (a is None or abs(a.yaw_deg - b.yaw_deg) > tol_deg or abs(a.pitch_deg - b.pitch_deg) > tol_deg
+                or abs(a.hfov_deg - b.hfov_deg) > 1e-6 or abs(a.height_m - b.height_m) > 5e-4
+                or abs(a.lens_x_m - b.lens_x_m) > 5e-4 or abs(a.lens_z_m - b.lens_z_m) > 5e-4)
+
+    def _detector(self, cam=None):
         c = self.cfg
         key = tuple(c[k] for k in GEOMETRY_KEYS)
         if key != self._geom_key:
@@ -112,12 +197,16 @@ class Perception:
                             tophat_min=int(c["tophat_min"]),
                             z_range=(0.15, float(c["view_far_cm"]) / 100.0))
             last_x = self._det.last_x if self._det is not None else None
-            self._det = LineDetector(self.camera_model(), lc)
-            self._det.last_x = last_x
+            self._det = LineDetector(cam or self.camera_model(), lc)
+            self._det.last_x = last_x          # (car frame: still valid after the head moved)
             self._geom_key = key
-        return self._det
+        det = self._det
+        if cam is not None and self._cam_moved(det.camera, cam, self.POSE_REBUILD_DEG):
+            det.camera = cam
+            det._size_cache = None             # homography and valid area are rebuilt at the next frame
+        return det
 
-    def _tape_detector(self):
+    def _tape_detector(self, cam=None):
         c = self.cfg
         key = tuple(c[k] for k in ("cam_hfov_deg", "cam_height_cm", "cam_pitch_deg", "tape_width_cm",
                                    "tape_proc_height", "tape_contrast", "tape_min_score", "tape_gap_cm",
@@ -133,27 +222,59 @@ class Perception:
                             gap_max_m=float(c["tape_gap_cm"]) / 100.0, model=model,
                             model_weight=float(c["tape_model_weight"]), colour_memory=bool(c["tape_colour_memory"]))
             old = self._tape
-            self._tape = TapeDetector(self.camera_model(), tc)
+            self._tape = TapeDetector(cam or self.camera_model(), tc)
             if old is not None:
                 self._tape.colour = old.colour          # what was learned about the tape colour is kept
             self._tape_key = key
+        if cam is not None:
+            self._move_tape_camera(self._tape, cam)
         return self._tape
+
+    def _move_tape_camera(self, det, cam):
+        """Give the tape detector the camera of this frame, keeping what it remembers (colour memory, horizon
+        estimates, tracking mask) consistent with the new head pose. Cheap: no image is processed; when the
+        head moved, only the small tracking mask is warped."""
+        old = det.camera
+        det.camera = cam
+        if old is None or old is cam:
+            return
+        moved = max(abs(old.yaw_deg - cam.yaw_deg), abs(old.pitch_deg - cam.pitch_deg))
+        if moved > self.TRACK_RESET_DEG:
+            det.prev_mask = None               # image-space tracking bonus: the tape is elsewhere in the picture now
+            det.h_est = []
+            return
+        H = int(det.cfg.proc_height)
+        W = det.prev_mask.shape[1] if det.prev_mask is not None else max(8, int(cam.width * H / cam.height))
+        if det.h_est and abs(old.pitch_deg - cam.pitch_deg) > 1e-4:
+            # horizon estimates are image rows: they move with the pitch
+            dv = cam.for_size(W, H).horizon_v() - old.for_size(W, H).horizon_v()
+            det.h_est = [v + dv for v in det.h_est]
+        if det.prev_mask is not None and moved > self.TRACK_SHIFT_DEG:
+            a, b = old.for_size(W, H), cam.for_size(W, H)
+            Hrot = b.K() @ b.R() @ a.R().T @ np.linalg.inv(a.K())    # pure head rotation: old pixel -> new pixel
+            det.prev_mask = cv2.warpPerspective(det.prev_mask.astype(np.uint8), Hrot, (W, H),
+                                                flags=cv2.INTER_NEAREST) > 0
 
     # -- obstacles ----------------------------------------------------------------------
     def obstacles(self, frame, res, now, corridor_half_m=0.12):
         """Camera obstacles (every few frames, from the vision thread). Sets res.obstacle = the nearest one in the
-        corridor the car sweeps along the line, with how many detections in a row saw it ("hits")."""
+        corridor the car sweeps along the line, with how many detections in a row saw it ("hits"). Measured with
+        the camera of res's frame (its head pose), so distances are in the car frame."""
         c = self.cfg
-        key = tuple(c[k] for k in ("cam_hfov_deg", "cam_height_cm", "cam_pitch_deg", "obstacle_learned"))
-        if key != self._obs_key:
+        h, w = frame.shape[:2]
+        cam = self.view_camera(res, w, h)
+        key = bool(c["obstacle_learned"])
+        if key != self._obs_key or self._obs is None:
             colour = None
             if c["obstacle_learned"]:
                 if self._obs_colour is None:
                     self._obs_colour = ObstacleColour.load(self.obstacle_colour_path) or False
                 colour = self._obs_colour or None
-            h, w = frame.shape[:2]
-            self._obs = ObstacleDetector(self.camera_model(w, h), colour=colour)
+            self._obs = ObstacleDetector(cam, colour=colour)
             self._obs_key = key
+        if self._cam_moved(self._obs.camera, cam, self.POSE_REBUILD_DEG):
+            self._obs.camera = cam
+            self._obs._size = None             # its processing-size camera is rebuilt
         found = self._obs.detect(frame)
         path = res.path_m if res.found and res.path_m else None
         ahead = [o for o in found if lateral_gap(o, path, corridor_half_m) <= 0.0]
@@ -178,12 +299,27 @@ class Perception:
     def process(self, frame, ts, frame_id):
         h, w = frame.shape[:2]
         self.frame_size = (w, h)
+        pose = self.pose = self.frame_pose(ts)
+        cam = self.camera_model(w, h, pose)
         mode = self.cfg["vision_mode"]
         if mode == "simple":
-            return self.simple.process(frame, self.cfg, ts, frame_id)
-        if mode == "tape":
-            return self._process_tape(frame, ts, frame_id)
-        det = self._detector()
+            res = self.simple.process(frame, self.cfg, ts, frame_id)
+        elif mode == "tape":
+            res = self._process_tape(frame, ts, frame_id, cam)
+        else:
+            res = self._process_birdseye(frame, ts, frame_id, cam)
+        res.cam_yaw_deg, res.cam_pitch_deg = float(pose.yaw_deg), float(pose.pitch_deg)
+        res.debug["cam"], res.debug["pose"] = cam, pose
+        if self.probe is not None:
+            try:
+                self.probe(frame, res)
+            except Exception as e:  # a calibration bug must not stop the vision
+                print("calibration probe error:", repr(e))
+        return res
+
+    def _process_birdseye(self, frame, ts, frame_id, cam):
+        h, w = frame.shape[:2]
+        det = self._detector(cam)
         m = det.detect(frame)
         res = TrackResult(ts=ts, frame_id=frame_id, size=(w, h), metric=True,
                           thr=int(self.cfg["tophat_min"]))
@@ -204,14 +340,16 @@ class Perception:
         res.err_far = float(np.clip(np.polyval(m.coef, z_far) / OFFSET_FULL_SCALE_M, -1, 1))
         return res
 
-    def _process_tape(self, frame, ts, frame_id):
+    def _process_tape(self, frame, ts, frame_id, cam=None):
         """Aymen's tape detector: the same measurements as the bird's-eye detector, found by scoring candidates on
         shape (sharp edges, perspective, no glare) instead of "bright and thin", so bright reflections lose."""
         h, w = frame.shape[:2]
-        det = self._tape_detector()
+        det = self._tape_detector(cam if cam is not None else self.camera_model(w, h))
         m = det.detect(frame)
         res = TrackResult(ts=ts, frame_id=frame_id, size=(w, h), metric=True, thr=int(self.cfg["tape_contrast"]))
         res.debug = {"m": m, "det": det, "tape": True}
+        # [C2] image quality (scattered reflections, burnt-out floor) for the gaze controller and the logs
+        res.clutter, res.glare_frac = float(getattr(m, "clutter", 0.0)), float(getattr(m, "glare_frac", 0.0))
         tape_mask = getattr(m, "tape_mask", None)
         res.white_frac = 0.0 if tape_mask is None else float(np.count_nonzero(tape_mask)) / tape_mask.size
         if not m.found or len(m.points_m) < 2:
@@ -291,8 +429,20 @@ class Perception:
                 cv2.putText(img, f"{o.kind} {o.distance_m * 100:.0f} cm", (x, max(y - 6, 12)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
         if view in ("raw", "overlay") and (self.cfg["show_rings"] or self.marks):
-            img = self._distance_rings(img if view == "overlay" else img.copy(), grid=bool(self.cfg["show_rings"]))
+            img = self._distance_rings(img if view == "overlay" else img.copy(), grid=bool(self.cfg["show_rings"]),
+                                       res=res)
+        if view in ("raw", "overlay") and self.calib_draw is not None:
+            img = img.copy() if img is frame else img
+            try:
+                self.calib_draw(img, res)
+            except Exception as e:
+                print("calibration overlay error:", repr(e))
         return img
+
+    def view_camera(self, res, w, h):
+        """Camera model of the frame `res` came from (its head pose), at the size of the picture drawn on."""
+        cam = res.debug.get("cam") if res is not None and res.debug else None
+        return cam.for_size(w, h) if cam is not None else self.camera_model(w, h)
 
     def _render(self, view, frame, res):
         if not res.metric:
@@ -355,39 +505,53 @@ class Perception:
             _label(img, name)
         return np.vstack([np.hstack([t[1] for t in tiles[:3]]), np.hstack([t[1] for t in tiles[3:]])])
 
-    def _distance_rings(self, img, grid=True):
-        """Lines across the floor at known distances from the point under the lens, drawn with the CURRENT camera
-        geometry: where the car believes 25, 50, 75, 100 cm are. Lay a tape strip at a measured distance: if the
+    def _distance_rings(self, img, grid=True, res=None):
+        """Lines across the floor at known distances from the point under the lens, drawn with the camera of THIS
+        frame (its head pose): where the car believes 25, 50, 75, 100 cm are. They stay on the same floor spots
+        while the head moves (if the calibration is right). Lay a tape strip at a measured distance: if the
         calibration is right, it sits on the ring. The thicker orange lines are D1 / D2, the distances typed in the
         calibration dialog; one that falls outside the picture is shown by an arrow at the edge."""
         h, w = img.shape[:2]
-        cam = self.camera_model(w, h)
+        cam = self.view_camera(res, w, h)
         rings = [(z, (255, 200, 60), 1, f"{int(z * 100)} cm", None) for z in GRID_M] if grid else []
         rings += [(d, (0, 150, 255), 3, f"D{i + 1} = {d * 100:g} cm", f"D{i + 1}") for i, d in enumerate(self.marks)]
+        xs = np.linspace(-0.6, 0.6, 49)
         for z, color, thick, text, tag in rings:
-            (u0, v0), (u1, v1) = cam.ground_to_pixel(np.array([-0.3, 0.3]), np.array([z, z]))
-            if 0 <= v0 < h:
-                cv2.line(img, (int(u0), int(v0)), (int(u1), int(v1)), color, thick, cv2.LINE_AA)
-                cv2.putText(img, text, (int(min(u1, w - 130)) + 4, int(v1) - 6), cv2.FONT_HERSHEY_SIMPLEX,
-                            0.55 if tag else 0.45, color, 2 if tag else 1, cv2.LINE_AA)
+            zs = np.full_like(xs, z)
+            front = cam.ground_depth(xs, zs) > 0.03            # points behind the lens would come back mirrored
+            uv = cam.ground_to_pixel(xs[front], zs[front]) if front.sum() >= 2 else np.zeros((0, 2))
+            inside = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
+            if inside.any():
+                pts = np.clip(uv, -5000, 5000).astype(np.int32)
+                cv2.polylines(img, [pts.reshape(-1, 1, 2)], False, color, thick, cv2.LINE_AA)
+                u1, v1 = uv[inside][-1]
+                cv2.putText(img, text, (int(min(u1, w - 130)) + 4, int(min(max(v1, 18.0), h - 4.0)) - 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55 if tag else 0.45, color, 2 if tag else 1, cv2.LINE_AA)
             elif tag:
-                above = v0 < 0
+                above = bool(len(uv) == 0 or uv[len(uv) // 2, 1] < h / 2)
                 where = "above" if above else "below"
                 row = 16 + 18 * int(tag[1:]) if above else h - 14 - 18 * (len(self.marks) - int(tag[1:]))
                 cv2.putText(img, f"{'^' if above else 'v'} {tag} ({z * 100:g} cm) is {where} the picture: "
                                  f"tilt the camera {'up' if above else 'down'} or check the calibration",
                             (8, row), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
         return img
+
     def _project(self, res, X, Z):
-        # (the tape detector's own camera is at its processing size: project with the frame's size)
-        cam = self.camera_model(*res.size) if res.debug.get("tape") else res.debug["det"].cam
+        # (the tape detector's own camera is at its processing size: project with the frame's camera)
+        cam = self.view_camera(res, *res.size)
         return cam.ground_to_pixel(np.asarray(X, float), np.asarray(Z, float))
 
     def _overlay(self, frame, res):
         out = frame.copy()
         det = res.debug["det"]
         h, w = out.shape[:2]
-        cv2.line(out, (w // 2, 0), (w // 2, h), (255, 220, 0), 1, cv2.LINE_AA)
+        # the car's axis on the floor (it is the image centre only when the head looks straight ahead)
+        cam = self.view_camera(res, w, h)
+        za = np.linspace(0.05, 2.0, 40)
+        front = cam.ground_depth(np.zeros_like(za), za) > 0.03
+        if front.sum() >= 2:
+            axis = np.clip(cam.ground_to_pixel(np.zeros(int(front.sum())), za[front]), -5000, 5000).astype(np.int32)
+            cv2.polylines(out, [axis.reshape(-1, 1, 2)], False, (255, 220, 0), 1, cv2.LINE_AA)
         if res.found and res.coef is not None:
             zs = np.linspace(res.z_span[0], res.z_span[1], 24)
             xs = np.polyval(res.coef, zs)

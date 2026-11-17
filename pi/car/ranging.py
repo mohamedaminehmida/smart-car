@@ -24,6 +24,8 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
+from .camera_pose import servo_to_pose
+
 BEAM_HALF_DEG = 8.0          # effective half-angle of the HC-SR04 beam for floor echoes
 MIN_CM, MAX_CM = 2.0, 300.0
 
@@ -70,11 +72,12 @@ def sonic_coverage_m(cfg, tilt_deg=None, pan_deg=None):
     along the path. Head-mounted: it tilts and pans with the camera."""
     h = max(float(cfg["sonic_height_cm"]) / 100.0, 0.01)
     if cfg["sonic_mount"] == "head":
-        if pan_deg is not None and abs(pan_deg - float(cfg["cam_center_pan"])) > 15:
+        # the sensor looks where the camera looks: same pose mapping as the camera (car/camera_pose.py)
+        pose = servo_to_pose(cfg, float(cfg["cam_calib_pan"]) if pan_deg is None else pan_deg,
+                             float(cfg["cam_calib_tilt"]) if tilt_deg is None else tilt_deg)
+        if abs(pose.yaw_deg) > 15:
             return 0.0
-        pitch = float(cfg["cam_pitch_deg"])
-        if tilt_deg is not None and cfg["cam_calibrated"]:
-            pitch += tilt_deg - float(cfg["cam_calib_tilt"])      # (larger tilt = looking further down)
+        pitch = pose.pitch_deg
     else:
         pitch = 0.0
     down = math.radians(pitch + BEAM_HALF_DEG)

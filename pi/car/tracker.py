@@ -51,6 +51,11 @@ class TrackResult:
     end_in_view: Optional[bool] = None             # True: the tape stops inside the picture (a real end?)
                                                    # False: it continues out of the picture; None: unknown
     obstacle: Optional[dict] = None                # nearest obstacle seen by the camera (car/obstacles.py)
+    # --- camera pose at capture + image quality (shared contract, Nov 2026) -------------------------------
+    cam_yaw_deg: float = 0.0                       # where the camera looked when this frame was taken
+    cam_pitch_deg: float = 0.0                     # (from the servo history; geometry already accounts for it)
+    clutter: float = 0.0                           # 0..1: many scattered bright blobs (glare, reflections)
+    glare_frac: float = 0.0                        # fraction of the floor area that is burnt-out glare
 
 
 class LineTracker:

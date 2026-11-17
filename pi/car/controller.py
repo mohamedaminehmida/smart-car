@@ -152,6 +152,8 @@ class PathFollower:
     MIN_FIRST_LOCK = 0.18   # m of line that must be seen to start following
     MIN_RELOCK = 0.25       # m of line needed to take over after the detection jumped
     MIN_STUB = 0.05         # m: a shorter piece, accepted only where the remembered line goes (corners)
+    CONF_FLOOR = 0.65       # speed factor at the lowest accepted detection confidence (the safety knob moves it)
+    MEMORY_FACTOR = 0.7     # speed factor while driving from memory (the safety knob moves it)
 
     def __init__(self):
         self.reset()
@@ -529,15 +531,17 @@ class PathFollower:
         factor, why = 1.0, ""
         if not nitro:
             conf = float(res.conf) if res is not None and not memory_only else 0.5
+            if not math.isfinite(conf):     # (a detector glitch must not poison the smoothed factor for good)
+                conf = 0.0
             lo = float(cfg["min_conf"])
-            target_f = 0.65 + 0.35 * clamp((conf - lo) / max(0.85 - lo, 1e-3), 0.0, 1.0)
+            target_f = self.CONF_FLOOR + (1.0 - self.CONF_FLOOR) * clamp((conf - lo) / max(0.85 - lo, 1e-3), 0.0, 1.0)
             self.conf_f += 0.3 * (target_f - self.conf_f)
             off = abs(ahead[0][0]) if ahead else 0.0           # how far the line is beside the car, right here
             f_off = clamp(1.0 - (off - 0.04) / 0.20, 0.6, 1.0)
             for f, name in ((self.conf_f, "unsure line"), (f_off, "off the line"),
                             (0.6 if (not memory_only and res.junction_m is not None and res.junction_m < 0.5) else 1.0,
                              "junction"),
-                            (0.7 if memory_only else 1.0, "memory")):
+                            (self.MEMORY_FACTOR if memory_only else 1.0, "memory")):
                 if f < 0.97 and f < factor:
                     why = name
                 factor *= f
@@ -601,17 +605,17 @@ def _curvature_profile(pts, step=0.02, smooth=2, span=5):
     # distance from the car: along the line, counted from the point closest to the car
     i0 = int(np.argmin(np.hypot(*P.T)))
     s_car = s - s[i0] + float(np.hypot(*P[i0]))
-    kap = np.zeros(n)
+    # (vectorised, Nov 2026 [C1]: same numbers as the former per-point loop, ~10x faster)
     h = min(span, (n - 1) // 2)
-    for i in range(n):
-        a, b = max(i - h, 0), min(i + h, n - 1)
-        if b - a < 2:
-            continue
-        p0, p1, p2 = P[a], P[i] if a < i < b else P[(a + b) // 2], P[b]
-        u, v = p1 - p0, p2 - p1
-        cross = u[0] * v[1] - u[1] * v[0]
-        den = math.hypot(*u) * math.hypot(*v) * math.hypot(*(p2 - p0))
-        kap[i] = -2.0 * cross / den if den > 1e-9 else 0.0     # (X right, Z ahead): a right bend is clockwise
+    i = np.arange(n)
+    a, b = np.maximum(i - h, 0), np.minimum(i + h, n - 1)
+    mid = np.where((a < i) & (i < b), i, (a + b) // 2)
+    p0, p1, p2 = P[a], P[mid], P[b]
+    u, v = p1 - p0, p2 - p1
+    cross = u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]
+    den = np.hypot(u[:, 0], u[:, 1]) * np.hypot(v[:, 0], v[:, 1]) * np.hypot(*(p2 - p0).T)
+    ok = (b - a >= 2) & (den > 1e-9)
+    kap = np.where(ok, -2.0 * cross / np.where(ok, den, 1.0), 0.0)   # (X right, Z ahead): a right bend is clockwise
     return P, s_car, kap
 
 

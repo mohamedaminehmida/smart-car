@@ -1,4 +1,5 @@
-"""Wheel-speed mixing for steering with the two driven wheels (no steering servo)."""
+"""Wheel-speed mixing for steering with the two driven wheels (no steering servo), and the start-up assist."""
+import math
 
 
 def mix_differential(v, steer, ratio, floor):
@@ -31,3 +32,231 @@ def lift_stall(w, min_drive):
     if abs(w) < 0.5 * min_drive:
         return 0.0
     return (1.0 if w > 0 else -1.0) * max(abs(w), min_drive)
+
+
+# ---- start-up assist: getting the car out of static friction -------------------------------------------------
+KICK_RAMP_S = 0.12        # after the kick the power glides down to the command over this time (no jerk)
+REST_S = 0.3              # without odometry: a wheel commanded 0 for this long is taken to be standing still
+BRAKE_FRACTION = 0.5      # a command falling below this fraction of its value during the kick = braking: stop now
+SHIMMY_HZ = 8.0           # steering wiggle (servo mode) / wheel alternation (differential mode) frequency
+SHIMMY_DIFF = 0.4         # differential-mode shimmy: the two wheels alternate kick x (1 +/- this)
+RETRY_STEP_PCT = 8.0      # each stall retry kicks this much harder ...
+RETRY_MAX_PCT = 90.0      # ... up to this
+RETRY_COOLDOWN_S = 0.5    # after a kick, wait at least this long before the next one
+RETRY_RESET_S = 1.0       # the car rolling this long forgets the past retries
+ALERT_TEXT = ("Car does not move: check the battery, or raise 'Min. motor power' / 'Start kick power' "
+              "(Tuning > Speed).")
+
+
+class _Wheel:
+    """Kick bookkeeping for one motor (or for both rear motors together in servo mode)."""
+
+    def __init__(self):
+        self.prev = 0.0             # last signed command
+        self.rest_since = -1e9      # when its command became 0 (at power-up it has been standing forever)
+        self.t0 = None              # kick start (StartAssist clock), None = no kick
+        self.level = 0.0            # kick power (%)
+        self.peak = 0.0             # largest command seen during the kick
+
+    def abort(self):
+        self.t0 = None
+
+
+class StartAssist:
+    """Static friction ("breakaway"): a motor needs much more power to START turning than to KEEP turning.
+
+    At 10-30 % the car stays put, although once rolling it would keep going at that power. So when a wheel goes from
+    standing to a small command, it gets a short kick (start_kick_pct for start_kick_ms), then the power glides
+    down to the command over KICK_RAMP_S. The command itself is never lowered: a big command (nitro) passes
+    unchanged. min_drive keeps meaning the minimum power that keeps the car ROLLING.
+
+    start_mode "shimmy": during the kick the steering servo wiggles (+/- start_shimmy_deg at SHIMMY_HZ), or in
+    differential mode the two wheels alternate, which unsticks the tyres with less forward lurch.
+
+    With the visual odometry (moving = True / False / None from VisualOdometry.moving_at): "standing" means the
+    floor does not move under the camera; when the car stays stuck for stall_s although the wheels are powered, it
+    is kicked again, a little harder each time, at most stall_retries times; then one alert is raised. Without
+    odometry data (None), only starts from rest are kicked.
+
+    Never kicks when disabled (e-stop, link lost) or at command 0. Braking (command falling during a kick) and
+    direction reversal stop the kick at once. Timing uses its own clock (sum of dt), so tests are deterministic.
+    """
+
+    def __init__(self):
+        self.t = 0.0
+        self._w = {"L": _Wheel(), "R": _Wheel(), "P": _Wheel()}     # P = the pair, servo mode
+        self.steer_offset_deg = 0.0
+        self.retries = 0
+        self.kicks = 0               # how many kicks so far (telemetry)
+        self.alert = None            # text for the UI, taken with pop_alert()
+        self._stall_since = None
+        self._moving_since = None
+        self._last_kick = -1e9
+        self._gave_up = False
+
+    # -- state ---------------------------------------------------------------------------------------------------
+    @property
+    def kicking(self):
+        return any(w.t0 is not None for w in self._w.values())
+
+    def pop_alert(self):
+        a, self.alert = self.alert, None
+        return a
+
+    def reset(self):
+        """Stopped from outside (e-stop, link lost): no kick in progress, the car is standing."""
+        for w in self._w.values():
+            w.abort()
+            w.prev, w.rest_since = 0.0, self.t - REST_S
+        self.steer_offset_deg = 0.0
+        self._stall_since = self._moving_since = None
+        self.retries, self._gave_up = 0, False
+
+    def steer_angle(self, angle, cfg):
+        """Servo angle with the shimmy wiggle added, kept within the steering range."""
+        if not self.steer_offset_deg:
+            return angle
+        centre = 90.0 + float(cfg["steer_trim"])
+        span = float(cfg["steer_max_deg"])
+        return min(max(angle + self.steer_offset_deg, centre - span), centre + span)
+
+    # -- one control tick ----------------------------------------------------------------------------------------
+    def apply(self, dt, left, right, cfg, linked=True, servo=True, enabled=True, moving=None):
+        """Wheel commands (%) -> wheel commands with the start kick. linked: both motors kicked together (servo mode
+        without drift); servo: the shimmy wiggles the steering servo instead of the wheels."""
+        self.t += dt
+        self.steer_offset_deg = 0.0
+        mode = cfg["start_mode"]
+        if not enabled:
+            self.reset()
+            return left, right
+        kick_pct = float(cfg["start_kick_pct"])
+        allow = mode != "off" and kick_pct > 0 and float(cfg["start_kick_ms"]) > 0
+        hold = float(cfg["start_kick_ms"]) / 1000.0
+        if linked:
+            pair = left if abs(left) >= abs(right) else right
+            self._track(self._w["L"], left, False, kick_pct, moving)      # keep their history for a later switch
+            self._track(self._w["R"], right, False, kick_pct, moving)
+            self._track(self._w["P"], pair, allow, kick_pct, moving)
+            active = [self._w["P"]]
+        else:
+            self._track(self._w["P"], left if abs(left) >= abs(right) else right, False, kick_pct, moving)
+            self._track(self._w["L"], left, allow, kick_pct, moving)
+            self._track(self._w["R"], right, allow, kick_pct, moving)
+            active = [self._w["L"], self._w["R"]]
+        cmds = [max(abs(left), abs(right))] if linked else [abs(left), abs(right)]
+        if allow:
+            self._watch_stall(active, cmds, kick_pct, hold, int(cfg["stall_retries"]), float(cfg["stall_s"]), moving)
+        # kick envelope per channel: 1 during the hold, gliding to 0 over KICK_RAMP_S
+        boosted = []
+        for w, mag in zip(active, cmds):
+            weight = self._weight(w, hold)
+            boosted.append(max(mag, mag + (w.level - mag) * weight) if weight > 0 else mag)
+        if linked:
+            mag = cmds[0]
+            if boosted[0] > mag > 0:
+                scale = boosted[0] / mag
+                left, right = _clamp100(left * scale), _clamp100(right * scale)
+        else:
+            left = math.copysign(_clamp100(boosted[0]), left) if left else 0.0
+            right = math.copysign(_clamp100(boosted[1]), right) if right else 0.0
+        if mode == "shimmy":
+            left, right = self._shimmy(active, hold, left, right, servo, float(cfg["start_shimmy_deg"]))
+        return left, right
+
+    def _track(self, w, cmd, allow, kick_pct, moving):
+        """Update one channel with its new signed command; start a kick when it leaves standstill.
+        allow = False: only the bookkeeping (a channel not in use now, or the assist is off)."""
+        mag = abs(cmd)
+        was = abs(w.prev) >= 0.5
+        if not allow:
+            w.abort()
+        if mag < 0.5:                                    # stopped: no kick, start counting the rest
+            w.abort()
+            if was:
+                w.rest_since = self.t
+            w.prev = 0.0
+            return
+        if was and (cmd > 0) != (w.prev > 0):            # reversal: immediate, never kicked (the car is rolling)
+            w.abort()
+        elif w.t0 is not None:
+            w.peak = max(w.peak, mag)
+            if mag < BRAKE_FRACTION * w.peak:            # the driver / pilot brakes: let go at once
+                w.abort()
+        if not was and allow and mag < kick_pct:
+            standing = moving is False or (moving is None and self.t - w.rest_since >= REST_S)
+            if standing:
+                self._start(w, kick_pct, mag)
+        w.prev = cmd
+
+    def _start(self, w, level, mag):
+        w.t0, w.level, w.peak = self.t, level, mag
+        self.kicks += 1
+        self._last_kick = self.t
+
+    @staticmethod
+    def _weight_at(w, t, hold):
+        if w.t0 is None:
+            return 0.0
+        el = t - w.t0
+        if el < hold:
+            return 1.0
+        if el < hold + KICK_RAMP_S:
+            return 1.0 - (el - hold) / KICK_RAMP_S
+        return 0.0
+
+    def _weight(self, w, hold):
+        weight = self._weight_at(w, self.t, hold)
+        if weight <= 0.0:
+            w.abort()
+        return weight
+
+    def _watch_stall(self, active, cmds, kick_pct, hold, max_retries, stall_s, moving):
+        """Powered but the floor does not move: kick again (harder), then give up with one alert."""
+        powered = any(m >= 0.5 for m in cmds)
+        if moving is True and powered:
+            if self._moving_since is None:
+                self._moving_since = self.t
+            elif self.t - self._moving_since >= RETRY_RESET_S:
+                self.retries, self._gave_up = 0, False
+        else:
+            self._moving_since = None
+        if not powered:
+            self._stall_since = None
+            self.retries, self._gave_up = 0, False
+            return
+        if moving is not False or any(w.t0 is not None for w in active):
+            self._stall_since = None                     # unknown, rolling, or a kick in progress: no verdict
+            return
+        if self._stall_since is None:
+            self._stall_since = self.t
+            return
+        if self.t - self._stall_since < stall_s or self.t - self._last_kick < hold + KICK_RAMP_S + RETRY_COOLDOWN_S:
+            return
+        self._stall_since = None
+        if self.retries < max_retries:
+            self.retries += 1
+            level = min(kick_pct + RETRY_STEP_PCT * self.retries, RETRY_MAX_PCT)
+            for w, mag in zip(active, cmds):
+                if mag >= 0.5:
+                    self._start(w, max(level, mag), mag)
+        elif not self._gave_up:
+            self._gave_up = True
+            self.alert = ALERT_TEXT
+
+    def _shimmy(self, active, hold, left, right, servo, amp_deg):
+        holding = [w for w in active if w.t0 is not None and self.t - w.t0 < hold]
+        if not holding:
+            return left, right
+        phase = 2.0 * math.pi * SHIMMY_HZ * (self.t - min(w.t0 for w in holding))
+        if servo:
+            self.steer_offset_deg = amp_deg * math.sin(phase)
+        elif len(holding) == len(active) == 2:
+            sq = 1.0 if math.sin(phase) >= 0 else -1.0
+            left = _clamp100(left * (1.0 + SHIMMY_DIFF * sq))
+            right = _clamp100(right * (1.0 - SHIMMY_DIFF * sq))
+        return left, right
+
+
+def _clamp100(v):
+    return min(max(v, -100.0), 100.0)

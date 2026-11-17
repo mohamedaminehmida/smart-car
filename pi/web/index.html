@@ -14,6 +14,14 @@
     <svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#121a2b"/><path d="M9 25l5-17h4l5 17" stroke="#38e1ff" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 12v2m0 3v2" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg>
     <div><b>G7 Smart Car</b><span>Console</span></div>
   </div>
+  <div class="status" id="statusBar" aria-live="polite">
+    <div class="st st-mode" id="stMode"><small>Mode</small><b>Manual</b></div>
+    <div class="st" id="stAuto"><small>Autopilot</small><b>off</b></div>
+    <div class="st" id="stModel" title="Following model and safety / speed setting"><small>Model</small><b>--</b></div>
+    <div class="st" id="stSpeed"><small>Speed</small><b class="num">0%</b></div>
+    <div class="st" id="stLimit" title="What limits the autopilot speed right now"><small>Limited by</small><b>--</b></div>
+    <div class="st st-rec" id="stRec" title="Autopilot session recording (see the Sessions card)"><small>Recording</small><b>auto</b></div>
+  </div>
   <div class="pills">
     <span class="pill" id="pLink"><i></i><em>Offline</em></span>
     <span class="pill" id="pCam"><i></i><em>Camera</em></span>
@@ -27,6 +35,11 @@
     <span>STOP</span><small>Space</small>
   </button>
 </header>
+
+<div class="viewer" id="viewerBar" hidden>
+  This console is only watching: another console drives the car (the emergency stop works from here).
+  <button id="btnTake">Drive from here</button>
+</div>
 
 <div class="banner" id="banner" hidden>
   <b>EMERGENCY STOP ACTIVE</b> motors are disabled and the autopilot is off.
@@ -46,7 +59,7 @@
         </div>
         <button class="learn toggle" id="btnMarks" aria-pressed="false" title="Show the distances D1 and D2 (from the calibration dialog) as orange lines on the camera view">D1 &middot; D2</button>
         <button class="learn toggle" id="btnRings" aria-pressed="true" title="Show / hide the distance rings (25, 50, 75, 100 cm) on the camera views">Distances</button>
-        <button class="learn" id="btnCalibCam" title="Tell the car how the camera is tilted, using a tape mark at a known distance">Calibrate angle</button>
+        <button class="learn" id="btnCalibCam" title="Guided camera calibration: lens height, tilt, field of view and how the head servos turn the camera">Calibrate camera</button>
         <button class="learn" id="btnLearn" title="Put the tape under the centre of the view, then press">Learn tape</button>
         <button class="learn toggle" id="btnRec" aria-pressed="false" title="Record the raw camera to pi/recordings/ (training data for the tape detector: tools/tape_label.py)">&#9679; Rec</button>
         <button class="icon" id="btnFull" title="Fullscreen (F)">&#x26F6;</button>
@@ -62,6 +75,10 @@
           <button class="chip bad" id="hCalib" hidden title="Open the camera calibration">camera not calibrated</button>
           <span class="chip diff" id="hDiff" hidden>DIFF STEER (X held)</span>
           <span class="chip kart" id="hKart" hidden>KART</span>
+          <span class="chip warn" id="hObs" hidden title="Nearest obstacle (distance sensor and camera)">obstacle</span>
+          <span class="chip mono" id="hVodo" hidden title="Speed measured by the camera (visual odometry)">odo</span>
+          <span class="chip" id="hGaze" hidden title="Automatic camera gaze">gaze</span>
+          <span class="chip rec" id="hRec" hidden title="This autopilot run is being recorded">REC</span>
         </div>
         <div class="nitro-glow" id="nitroGlow"></div>
         <div class="kart-count" id="kartCount" aria-live="assertive"></div>
@@ -127,6 +144,23 @@
         <input type="range" id="sManual" min="10" max="100" step="1" data-key="manual_speed"></label>
       <label class="slider"><span>Autopilot speed</span><output id="oAuto">35%</output>
         <input type="range" id="sAuto" min="10" max="100" step="1" data-key="auto_speed"></label>
+      <!-- === [C1] autopilot controls (model selector, safety/speed knob) go here === -->
+      <div class="ap-ctrl" id="apCtrl">
+        <label class="ap-model" title="How the autopilot follows the line. All models share the same memory of the line and can be switched while driving.">
+          <span>Following model</span>
+          <select id="apModel" data-key="auto_model">
+            <option value="hybrid">hybrid</option><option value="predictive">predictive</option>
+            <option value="stanley">stanley</option><option value="pursuit">pursuit</option>
+            <option value="cautious">cautious</option>
+          </select>
+        </label>
+        <p class="ap-desc" id="apDesc"></p>
+        <label class="slider ap-safety" title="One knob for how carefully the autopilot drives: cruise and bend speed, braking, how strict it is about what counts as the line, how long it drives on memory. 50% = as tuned.">
+          <span>Safety / speed</span><output id="oSafety">50% safe</output>
+          <input type="range" id="sSafety" min="0" max="100" step="1" value="50" aria-label="Safety (left) to speed (right)">
+        </label>
+        <div class="ap-scale"><span>Safe</span><span id="apCruise">cruise --</span><span>Fast</span></div>
+      </div>
       <div class="actions">
         <button class="nitro" id="btnNitro"><b>NITRO</b><small>hold &middot; <kbd>Shift</kbd> &middot; R1</small></button>
         <button class="horn" id="btnHorn" title="Horn (H / L1). Hold to keep honking"><b>HORN</b><small><kbd>H</kbd> &middot; L1</small></button>
@@ -151,8 +185,35 @@
           <button class="wide-btn" id="cSetCenter" title="Use the current camera position as the centre">Set current as centre</button>
           <button class="wide-btn" id="cSave">Save as Line view</button>
           <p class="hint">Arrow keys or right stick move the camera. Move it until it looks straight ahead, press "Set current as centre", then aim it at the floor and save the line view.</p>
+          <!-- === [C2] active camera (gaze) controls go here === -->
+          <div class="trow gaze" id="gazeBox">
+            <label class="toggle" title="In autopilot the camera turns towards bends, looks closer (and the car slows down) when reflections clutter the picture, and looks left and right when the line is lost. A manual camera move pauses it for a few seconds. Settings: Tuning, Camera.">
+              <span>Autopilot moves the camera</span><input type="checkbox" id="gazeToggle"></label>
+            <div class="chips"><span class="chip" id="gazeState">off</span><span class="hint" id="gazeInfo" style="margin:0"></span></div>
+          </div>
         </div>
       </div>
+    </div>
+
+    <!-- === [D] sessions card goes here === -->
+    <div class="card sessions" id="sessCard">
+      <div class="card-head"><h2>Sessions</h2><span class="sess-tag" id="sessTag">idle</span></div>
+      <label class="switch-row" title="Record every autopilot run (video + data) in pi/recordings/sessions/">
+        <input type="checkbox" id="sessAuto" data-key="session_record">
+        <span class="sw" aria-hidden="true"></span>
+        <span class="switch-txt"><b>Record autopilot runs</b><small>Video and data, from engage to stop</small></span>
+      </label>
+      <div class="sess-live" id="sessLive" hidden>
+        <span class="dot" aria-hidden="true"></span><span class="mono" id="sessLiveTxt">recording</span>
+        <button class="mini" id="sessMark" title="Add a marker at this moment (it shows in the report)">Mark moment</button>
+      </div>
+      <ul class="sess-list" id="sessList"><li class="sess-empty">No runs recorded yet. Engage the autopilot to record one.</li></ul>
+      <div class="sess-actions">
+        <a class="btn" id="sessAll" href="/api/sessions/download-all?n=5" download>Download last 5 (zip)</a>
+        <button class="btn" id="sessRefresh">Refresh</button>
+      </div>
+      <div class="sess-free" id="sessFree"></div>
+      <p class="hint">Send the zip to the team to analyse it. On a PC: <code>python pi/tools/session_report.py runs.zip</code> makes a report with plots and pictures.</p>
     </div>
 
     <div class="card fx">
@@ -173,7 +234,12 @@
 
     <div class="card tune">
       <details>
-        <summary><h2>Tuning</h2><small>saved automatically</small></summary>
+        <summary><h2>Tuning</h2><small id="tuneInfo">saved automatically</small></summary>
+        <div class="tune-tools">
+          <input type="search" id="tuneSearch" placeholder="Find a setting (speed, tape, camera...)" aria-label="Find a setting">
+          <label class="chk inline"><input type="checkbox" id="tuneChanged"> Changed only</label>
+          <button class="mini" id="tuneFold" title="Open or close every group">Open all</button>
+        </div>
         <div id="tuning"></div>
         <button class="wide-btn danger" id="btnCfgReset">Reset all to defaults</button>
       </details>
@@ -184,56 +250,115 @@
 <div class="toasts" id="toasts" aria-live="polite"></div>
 
 <dialog id="calibDlg">
-  <h2>Calibrate the camera</h2>
-  <p class="hint">The car needs three things to read distances from the picture: the <b>height</b> of the lens, its <b>tilt</b> and its
-  <b>field of view</b>. You measure the height; two tape strips at known distances give the other two.</p>
-  <div class="calib-top">
-  <svg viewBox="0 0 660 290" class="calib-svg" role="img" aria-label="Side view: camera at height H above the floor, point P under the lens, tape strips at distances D1 and D2 from P">
-    <line x1="30" y1="215" x2="640" y2="215" class="floor"/>
-    <line x1="144" y1="115" x2="240" y2="215" class="ray"/>
-    <line x1="144" y1="115" x2="640" y2="168" class="ray dashed"/>
-    <line x1="120" y1="128" x2="120" y2="215" class="dash"/>
-    <g transform="translate(120 105) rotate(22)"><rect x="-26" y="-14" width="52" height="28" rx="6" class="cam"/><circle cx="26" cy="0" r="7" class="lens"/></g>
-    <circle cx="120" cy="215" r="5" class="pt"/>
-    <text x="120" y="237" class="lbl" text-anchor="middle">P</text>
-    <text x="60" y="176" class="lbl amber">H</text>
-    <line x1="80" y1="108" x2="80" y2="215" class="dim"/>
-    <line x1="74" y1="108" x2="86" y2="108" class="dim"/>
-    <text x="150" y="97" class="small">lens</text>
-    <rect x="268" y="208" width="14" height="7" class="strip"/>
-    <rect x="418" y="208" width="14" height="7" class="strip"/>
-    <text x="275" y="198" class="small" text-anchor="middle">strip 1</text>
-    <text x="425" y="198" class="small" text-anchor="middle">strip 2</text>
-    <line x1="120" y1="256" x2="275" y2="256" class="dim"/><line x1="275" y1="215" x2="275" y2="256" class="dash"/>
-    <text x="197" y="250" class="lbl amber" text-anchor="middle">D1</text>
-    <line x1="120" y1="278" x2="425" y2="278" class="dim"/><line x1="425" y1="215" x2="425" y2="278" class="dash"/>
-    <text x="272" y="272" class="lbl amber" text-anchor="middle">D2</text>
-    <text x="640" y="205" class="small" text-anchor="end">floor</text>
-  </svg>
-  <div class="calib-live">
-    <div class="calib-live-head"><b>Live camera</b>
-      <label class="chk inline"><input type="checkbox" id="cShow" checked> Show D1 / D2 on the camera</label></div>
-    <img id="calibPreview" alt="Live camera with the D1 and D2 lines">
-    <p class="hint">The <b style="color:#ff9a1f">orange lines</b> are where the car <i>currently thinks</i> D1 and D2 are, and they move
-    as you type. Put the tape strips at the <b>real</b> distances, measured with a ruler (they need not sit on the lines yet). Then you
-    click each strip, and after the calibration the lines fall on the strips.</p>
-  </div>
-  </div>
-  <ol class="calib-steps">
-    <li><b>H</b>: with a ruler, from the floor to the middle of the lens.</li>
-    <li><b>P</b> is the spot on the floor straight below the lens. Lay a strip of tape across the floor, straight in front of the lens,
-      at distance <b>D1</b> from P (about 30 cm). Measure along the floor.</li>
-    <li>A second strip farther away at <b>D2</b> (about twice D1). Both strips must be visible in the picture.</li>
-    <li>Press <b>Start</b>, then click the middle of strip 1, then strip 2, in the camera view. The amber lines show where the car
-      currently <i>thinks</i> D1 and D2 are.</li>
+  <div class="cal-head"><h2>Calibrate the camera</h2><span class="cal-pose mono" id="calPose">yaw -- &middot; pitch --</span></div>
+  <p class="hint">The car reads distances from the picture. For that it needs the lens <b>height</b>, the camera's <b>tilt</b> and
+  <b>field of view</b>, and how the pan / tilt servos turn the camera, so the distances stay right when the head moves.
+  Do the steps in order; each one can be skipped (the default stays) or redone. The car never drives during the calibration.</p>
+  <ol class="cal-steps" id="calSteps">
+    <li data-step="height"><b>1</b> Lens height</li>
+    <li data-step="pitch_fov"><b>2</b> Tilt + view</li>
+    <li data-step="tilt_gain"><b>3</b> Tilt gain</li>
+    <li data-step="straight"><b>4</b> Straight ahead</li>
+    <li data-step="pan_gain"><b>5</b> Pan gain</li>
+    <li data-step="lag"><b>6</b> Servo lag</li>
+    <li data-step="verify"><b>7</b> Check</li>
   </ol>
-  <div class="calib-grid">
-    <label>H, lens height (cm)<input id="cH" type="number" min="3" max="40" step="0.5"></label>
-    <label>D1, first strip (cm)<input id="cD1" type="number" min="10" max="150" step="1" value="30"></label>
-    <label>D2, second strip (cm)<input id="cD2" type="number" min="10" max="150" step="1" value="60"></label>
+  <div class="calib-top">
+    <div class="cal-panels">
+      <section class="cal-panel" data-step="height">
+        <p>Put the head where you will drive with it (usually <b>Line view</b>: the floor about 15-70 cm ahead is in the picture),
+        and do not move it until step 2 is done. With a ruler, measure from the floor to the <b>middle of the lens</b>.</p>
+        <div class="calib-grid">
+          <label>H, lens height (cm)<input id="cH" type="number" min="3" max="40" step="0.5"></label>
+          <label>Lens in front of the tilt axis (cm)<input id="cArmL" type="number" min="0" max="6" step="0.1"></label>
+          <label>Tilt axis in front of the pan axis (cm)<input id="cArmP" type="number" min="-3" max="5" step="0.1"></label>
+        </div>
+        <p class="hint">The two lever-arm values are optional (defaults: 2 and 0 cm, typical of the Freenove head): the lens swings on
+        them when the head turns. Measure them on the bracket if you can.</p>
+      </section>
+      <section class="cal-panel" data-step="pitch_fov">
+        <svg viewBox="0 0 660 290" class="calib-svg" role="img" aria-label="Side view: camera at height H above the floor, point P under the lens, tape strips at distances D1 and D2 from P">
+          <line x1="30" y1="215" x2="640" y2="215" class="floor"/>
+          <line x1="144" y1="115" x2="240" y2="215" class="ray"/>
+          <line x1="144" y1="115" x2="640" y2="168" class="ray dashed"/>
+          <line x1="120" y1="128" x2="120" y2="215" class="dash"/>
+          <g transform="translate(120 105) rotate(22)"><rect x="-26" y="-14" width="52" height="28" rx="6" class="cam"/><circle cx="26" cy="0" r="7" class="lens"/></g>
+          <circle cx="120" cy="215" r="5" class="pt"/>
+          <text x="120" y="237" class="lbl" text-anchor="middle">P</text>
+          <text x="60" y="176" class="lbl amber">H</text>
+          <line x1="80" y1="108" x2="80" y2="215" class="dim"/>
+          <line x1="74" y1="108" x2="86" y2="108" class="dim"/>
+          <text x="150" y="97" class="small">lens</text>
+          <rect x="268" y="208" width="14" height="7" class="strip"/>
+          <rect x="418" y="208" width="14" height="7" class="strip"/>
+          <text x="275" y="198" class="small" text-anchor="middle">strip 1</text>
+          <text x="425" y="198" class="small" text-anchor="middle">strip 2</text>
+          <line x1="120" y1="256" x2="275" y2="256" class="dim"/><line x1="275" y1="215" x2="275" y2="256" class="dash"/>
+          <text x="197" y="250" class="lbl amber" text-anchor="middle">D1</text>
+          <line x1="120" y1="278" x2="425" y2="278" class="dim"/><line x1="425" y1="215" x2="425" y2="278" class="dash"/>
+          <text x="272" y="272" class="lbl amber" text-anchor="middle">D2</text>
+          <text x="640" y="205" class="small" text-anchor="end">floor</text>
+        </svg>
+        <p><b>P</b> is the floor point right under the lens. Lay two strips of tape <b>across</b> the floor, square to the car, in front of
+        the lens: strip 1 at <b>D1</b> (about 30 cm) and strip 2 at <b>D2</b> (about 60 cm), measured from P to the <b>middle</b> of each
+        strip. Both must be in the picture. Press <b>Run</b>: the head turns to look straight ahead (the tilt is kept), the car finds the
+        strips (green lines) and solves its tilt and field of view. The orange lines show where the car thinks D1 and D2 are: after the
+        calibration they sit on the strips.</p>
+        <div class="calib-grid">
+          <label>D1, first strip (cm)<input id="cD1" type="number" min="10" max="150" step="1" value="30"></label>
+          <label>D2, second strip (cm)<input id="cD2" type="number" min="10" max="150" step="1" value="60"></label>
+          <label class="chk"><input type="checkbox" id="cTwo" checked> Two strips (also finds the field of view)</label>
+        </div>
+        <p class="hint">If the strips are not found (poor light, reflections), press <b>Click the strips</b> and click the middle of
+        strip 1, then strip 2, in the live picture. With one strip only, the field of view is kept.</p>
+        <button class="wide-btn" id="cStart">Click the strips</button>
+      </section>
+      <section class="cal-panel" data-step="tilt_gain">
+        <p>Leave the two strips where they are. Press <b>Run</b>: the car tilts the head by about 12&deg; down and up and measures the
+        strips again. This tells it how much the camera really tilts per servo degree (and in which direction), so distances stay
+        right when the head tilts (Line view, Centre, the pad, the automatic gaze).</p>
+      </section>
+      <section class="cal-panel" data-step="straight">
+        <p>Remove the strips. Put the car on a <b>straight tape</b>, pointing exactly along it, with the tape under the lens. Press
+        <b>Run</b>: the car turns the head until the tape runs straight along the picture's axis. That pan angle is "straight ahead"
+        (yaw 0); every other pan angle is measured from it.</p>
+      </section>
+      <section class="cal-panel" data-step="pan_gain">
+        <p>Same straight tape. Press <b>Run</b>: the car pans the head about 20&deg; left and right and measures how the tape turns in
+        the picture: how much the camera really turns per servo degree, and to which side. It also refines "straight ahead".</p>
+      </section>
+      <section class="cal-panel" data-step="lag">
+        <p>Optional. Keep something with texture in view (the tape is fine). Press <b>Run</b>: the car steps the head four times and
+        times when the picture moves. Frames are then measured with the angles the head had when they were taken, even while it moves.
+        Skip it to keep the default.</p>
+      </section>
+      <section class="cal-panel" data-step="verify">
+        <p>Same straight tape. Move the head (buttons below, or the right stick) and watch the numbers: the tape's position and
+        angle (in the car frame) must stay put, and the green tape outline and the blue distance lines must stay on the floor.
+        <b>Run</b> does it automatically at five head poses. The measured tape width should match your tape.</p>
+        <div class="cal-check mono"><div id="calCheck"></div><button class="chip" id="calCheckReset" title="Forget the numbers seen so far">restart the spread</button></div>
+      </section>
+      <div class="cal-status" id="calStatus"><div class="cal-bar"><i id="calBar"></i></div><div id="calMsg"></div></div>
+    </div>
+    <div class="calib-live">
+      <div class="calib-live-head"><b>Live camera</b>
+        <label class="chk inline"><input type="checkbox" id="cShow" checked> Show D1 / D2</label></div>
+      <img id="calibPreview" alt="Live camera with the distance lines and the strips found">
+      <div class="cal-head-pad" id="calPad">
+        <button data-d="pan,-5" title="Pan left 5 deg">&#9664;</button><button data-d="tilt,5" title="Tilt down 5 deg">&#9660;</button>
+        <button data-d="tilt,-5" title="Tilt up 5 deg">&#9650;</button><button data-d="pan,5" title="Pan right 5 deg">&#9654;</button>
+        <button data-p="center">Centre</button><button data-p="line">Line view</button>
+      </div>
+      <div class="cal-live mono" id="calLive"></div>
+    </div>
   </div>
-  <label class="chk"><input type="checkbox" id="cTwo" checked> Use both strips (also finds the field of view; recommended for a USB webcam)</label>
-  <div class="dlg-actions"><button class="wide-btn" id="cStart">Start</button><button class="wide-btn" id="cCancel">Cancel</button></div>
+  <div class="cal-actions">
+    <button class="wide-btn" id="calBack">&#8592; Back</button>
+    <button class="wide-btn" id="calReset" title="Forget this step's result: back to the default value">Reset step</button>
+    <button class="wide-btn" id="calSkip">Skip</button>
+    <button class="wide-btn primary" id="calRun">Run</button>
+    <button class="wide-btn" id="cCancel">Close</button>
+  </div>
 </dialog>
 
 <dialog id="help">
@@ -246,8 +371,9 @@
         <dt><kbd>A</kbd><kbd>D</kbd></dt><dd>Steer left / right</dd>
         <dt><kbd>Shift</kbd></dt><dd>NITRO (full speed, hold)</dd>
         <dt><kbd>X</kbd></dt><dd>Hold: differential steering on top of the servo (tight turn / spin). In kart mode: drift, sparks charge, release for a boost</dd>
-        <dt><kbd>Space</kbd></dt><dd>EMERGENCY STOP</dd>
+        <dt><kbd>Space</kbd></dt><dd>EMERGENCY STOP (works everywhere, also in dialogs)</dd>
         <dt><kbd>R</kbd></dt><dd>Re-arm after a stop</dd>
+        <dt><kbd>N</kbd></dt><dd>Mark this moment in the recorded run</dd>
         <dt><kbd>P</kbd></dt><dd>Autopilot on / off</dd>
         <dt><kbd>&uarr;</kbd><kbd>&darr;</kbd><kbd>&larr;</kbd><kbd>&rarr;</kbd></dt><dd>Move the camera</dd>
         <dt><kbd>C</kbd> <kbd>L</kbd></dt><dd>Camera centre / line view</dd>
@@ -283,5 +409,9 @@
 </dialog>
 
 <script src="app.js"></script>
+<!-- === extra scripts: [B] calib.js, [C1]/[C2] autopilot.js, [D] sessions.js === -->
+<script src="calib.js"></script>
+<script src="sessions.js"></script>
+<script src="autopilot.js"></script>
 </body>
 </html>

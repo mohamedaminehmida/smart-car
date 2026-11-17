@@ -10,27 +10,57 @@ let view = "overlay";
 try { view = localStorage.getItem("view") || view; } catch (e) {}
 const VIEW_ORDER = ["raw", "overlay", "mask", "pipeline"];
 const inputs = {};   // tuning key -> {el, out, p}
+window.onStateHooks = window.onStateHooks || [];   // extra scripts push (state) => {...} here
+
+/* ------------------------------------------------------------ hooks for the other scripts (calib.js, autopilot.js, sessions.js)
+   G7.on("state" | "hello" | "cfg", fn) is called after app.js has handled each message; the same data is also
+   dispatched as window events "car:state", "car:hello", "car:cfg" (event.detail). */
+const hooks = { state: [], hello: [], cfg: [] };
+function emit(kind, data) {
+  for (const fn of hooks[kind]) { try { fn(data); } catch (e) { console.error(`[${kind} hook]`, e); } }
+  try { window.dispatchEvent(new CustomEvent("car:" + kind, { detail: data })); } catch (e) { console.error(e); }
+  try { document.dispatchEvent(new CustomEvent("g7:" + kind, { detail: data })); } catch (e) { console.error(e); }
+}
 
 /* ------------------------------------------------------------ websocket */
 const send = (o) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
+let lastMsg = 0, retry = null;
 
 function connect() {
+  clearTimeout(retry);
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
-  ws.onopen = () => { lastEvent = null; setPill("pLink", "ok", "Connected"); };
-  ws.onclose = () => {
-    setPill("pLink", "bad", "Offline");
+  const sock = new WebSocket(`${proto}://${location.host}/ws`);
+  ws = sock;
+  sock.onopen = () => { lastEvent = null; lastMsg = performance.now(); setPill("pLink", "ok", "Connected"); };
+  sock.onclose = () => {
+    if (ws !== sock) return;              // an old socket the watchdog already replaced
+    setPill("pLink", "bad", "Offline - reconnecting");
     $("feedEmpty").textContent = "Connection lost - retrying...";
     $("feedEmpty").style.display = "";
-    setTimeout(connect, 1000);
+    document.body.classList.add("offline");
+    retry = setTimeout(connect, 1000);
   };
-  ws.onmessage = (e) => {
-    const m = JSON.parse(e.data);
+  sock.onmessage = (e) => {
+    if (ws !== sock) return;
+    lastMsg = performance.now();
+    let m;
+    try { m = JSON.parse(e.data); } catch (err) { return; }
     if (m.t === "hello") onHello(m);
     else if (m.t === "state") onState(m);
     else if (m.t === "cfg") { cfg = m.cfg; syncCfg(); }
   };
 }
+// A Wi-Fi drop can leave the socket "open" for a long time without data: after 2.5 s of silence, start again.
+setInterval(() => {
+  if (ws && ws.readyState === 1 && performance.now() - lastMsg > 2500) {
+    const old = ws;
+    ws = null;
+    try { old.close(); } catch (e) {}
+    setPill("pLink", "bad", "No data - reconnecting");
+    document.body.classList.add("offline");
+    connect();
+  }
+}, 1000);
 
 function setPill(id, cls, text) {
   const el = $(id);
@@ -69,13 +99,14 @@ function toggleFullscreen() {
 /* ------------------------------------------------------------ hello / config */
 function onHello(m) {
   myId = m.id; params = m.params; cfg = m.cfg;
+  document.body.classList.remove("offline");
   buildTuning();
   buildSwatches(m.colors);
   buildLedModes(m.led_modes);
   buildSongs(m.songs);
   syncCfg();
   setView(view);
-  resendMarks();
+  emit("hello", m);
 }
 
 function bindSpeedSlider(el, out) {
@@ -94,47 +125,118 @@ function setParam(key, value) {
   timers[key] = setTimeout(() => send({ t: "set", key, value }), 60);
 }
 
+/* Tuning: groups fold (remembered), a search box, "changed only", and a reset button on every changed setting. */
+const esc = (x) => String(x).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+let tuneOpen = {};
+try { tuneOpen = JSON.parse(localStorage.getItem("tuneOpen") || "{}") || {}; } catch (e) {}
+let tuneFiltering = false;
 function buildTuning() {
   const root = $("tuning");
   root.innerHTML = "";
+  for (const k of Object.keys(inputs)) delete inputs[k];
   const groups = {};
   for (const p of params) {
     if (p.key === "manual_speed" || p.key === "auto_speed") continue;
     (groups[p.group] = groups[p.group] || []).push(p);
   }
   for (const [name, list] of Object.entries(groups)) {
-    const g = document.createElement("div");
+    const g = document.createElement("details");
     g.className = "tgroup";
-    g.innerHTML = `<h3>${name}</h3>`;
+    g.dataset.group = name;
+    g.open = !!tuneOpen[name];
+    g.innerHTML = `<summary><h3>${esc(name)}</h3><span class="tcount"></span></summary><div class="tbody"></div>`;
+    g.addEventListener("toggle", () => {
+      if (tuneFiltering) return;
+      tuneOpen[name] = g.open;
+      try { localStorage.setItem("tuneOpen", JSON.stringify(tuneOpen)); } catch (e) {}
+    });
+    const body = g.querySelector(".tbody");
     for (const p of list) {
       const row = document.createElement("div");
       row.className = "trow";
-      if (p.hint) row.title = p.hint;
+      row.dataset.key = p.key;
+      row.dataset.search = `${p.label} ${p.key} ${p.hint || ""} ${name}`.toLowerCase();
+      const hint = p.hint ? `<p class="thint">${esc(p.hint)}</p>` : "";
+      const reset = p.default === undefined ? "" :
+        `<button class="treset" type="button" title="Back to the default: ${esc(fmtAny(p, p.default))}" aria-label="Reset ${esc(p.label)}">&#8634;</button>`;
       if (p.kind === "bool") {
-        row.innerHTML = `<label class="toggle"><span>${p.label}</span><input type="checkbox"></label>`;
+        row.innerHTML = `<label class="toggle"><span>${esc(p.label)}</span><input type="checkbox"></label>${reset}${hint}`;
         const el = row.querySelector("input");
-        el.onchange = () => setParam(p.key, el.checked);
-        inputs[p.key] = { el, p };
+        el.onchange = () => { setParam(p.key, el.checked); markChanged(); };
+        inputs[p.key] = { el, p, row };
       } else if (p.kind === "choice") {
-        row.innerHTML = `<label class="toggle"><span>${p.label}</span><select>${p.choices.map((c) => `<option>${c}</option>`).join("")}</select></label>`;
+        row.innerHTML = `<label class="toggle"><span>${esc(p.label)}</span><select>${p.choices.map((c) => `<option>${esc(c)}</option>`).join("")}</select></label>${reset}${hint}`;
         const el = row.querySelector("select");
-        el.onchange = () => setParam(p.key, el.value);
-        inputs[p.key] = { el, p };
+        el.onchange = () => { setParam(p.key, el.value); markChanged(); };
+        inputs[p.key] = { el, p, row };
       } else {
-        row.innerHTML = `<label class="slider"><span>${p.label}</span><output></output><input type="range" min="${p.lo}" max="${p.hi}" step="${p.step}"></label>`;
+        row.innerHTML = `<label class="slider"><span>${esc(p.label)}</span><output></output><input type="range" min="${p.lo}" max="${p.hi}" step="${p.step}"></label>${reset}${hint}`;
         const el = row.querySelector("input"), out = row.querySelector("output");
-        el.oninput = () => { out.textContent = fmt(p, +el.value); setParam(p.key, +el.value); };
-        inputs[p.key] = { el, out, p };
+        el.oninput = () => { out.textContent = fmt(p, +el.value); setParam(p.key, +el.value); markChanged(); };
+        inputs[p.key] = { el, out, p, row };
       }
-      g.appendChild(row);
+      const rb = row.querySelector(".treset");
+      if (rb) rb.onclick = () => { setParam(p.key, p.default); syncCfg(); };
+      body.appendChild(row);
     }
     root.appendChild(g);
   }
+  applyTuneFilter();
 }
 function fmt(p, v) {
   const d = p.step >= 1 ? 0 : p.step >= 0.1 ? 1 : p.step >= 0.01 ? 2 : 4;
   return (+v).toFixed(d);
 }
+function fmtAny(p, v) { return p.kind === "bool" ? (v ? "on" : "off") : p.kind === "choice" ? String(v) : fmt(p, v); }
+function isDefault(p, v) {
+  if (p.default === undefined || v === undefined) return true;
+  if (p.kind === "bool") return !!v === !!p.default;
+  if (p.kind === "choice") return v === p.default;
+  return Math.abs(+v - +p.default) < Math.max(+p.step || 0, 1e-9) / 2;
+}
+function markChanged() {
+  let total = 0;
+  const per = {};
+  for (const it of Object.values(inputs)) {
+    if (!it.row) continue;
+    const v = cfg[it.p.key];
+    const changed = !isDefault(it.p, v);
+    it.row.classList.toggle("changed", changed);
+    if (changed) { total++; per[it.p.group] = (per[it.p.group] || 0) + 1; }
+  }
+  document.querySelectorAll("#tuning .tgroup").forEach((g) => {
+    const n = per[g.dataset.group] || 0;
+    g.querySelector(".tcount").textContent = n ? `${n} changed` : "";
+  });
+  $("tuneInfo").textContent = total ? `${total} changed, saved automatically` : "all at defaults";
+}
+function applyTuneFilter() {
+  const words = $("tuneSearch").value.toLowerCase().split(/\s+/).filter(Boolean);
+  const changedOnly = $("tuneChanged").checked;
+  tuneFiltering = true;
+  document.querySelectorAll("#tuning .tgroup").forEach((g) => {
+    let shown = 0;
+    g.querySelectorAll(".trow").forEach((r) => {
+      const ok = words.every((w) => r.dataset.search.includes(w)) && (!changedOnly || r.classList.contains("changed"));
+      r.hidden = !ok;
+      if (ok) shown++;
+    });
+    g.hidden = shown === 0;
+    g.open = (words.length || changedOnly) ? shown > 0 : !!tuneOpen[g.dataset.group];
+  });
+  // the "toggle" events fire later (asynchronously): keep ignoring them until then
+  setTimeout(() => { tuneFiltering = false; }, 0);
+}
+$("tuneSearch").addEventListener("input", applyTuneFilter);
+$("tuneSearch").addEventListener("keydown", (e) => { if (e.key === "Escape") { $("tuneSearch").value = ""; applyTuneFilter(); $("tuneSearch").blur(); } });
+$("tuneChanged").addEventListener("change", () => { markChanged(); applyTuneFilter(); });
+$("tuneFold").onclick = () => {
+  const groups = [...document.querySelectorAll("#tuning .tgroup")].filter((g) => !g.hidden);
+  const open = !groups.every((g) => g.open);
+  for (const g of groups) { g.open = open; tuneOpen[g.dataset.group] = open; }
+  try { localStorage.setItem("tuneOpen", JSON.stringify(tuneOpen)); } catch (e) {}
+  $("tuneFold").textContent = open ? "Close all" : "Open all";
+};
 function syncCfg() {
   for (const [key, it] of Object.entries(inputs)) {
     if (document.activeElement === it.el || cfg[key] === undefined) continue;
@@ -150,13 +252,16 @@ function syncCfg() {
   $("sPan").min = lim("cam_pan_min", 0); $("sPan").max = lim("cam_pan_max", 180);
   $("sTilt").min = lim("cam_tilt_min", 0); $("sTilt").max = lim("cam_tilt_max", 180);
   $("btnRings").setAttribute("aria-pressed", String(!!cfg.show_rings));
+  markChanged();
   drawPad();
+  emit("cfg", cfg);
 }
 $("btnCfgReset").onclick = () => { if (confirm("Reset every setting to its default?")) send({ t: "cfg_reset" }); };
 
 /* ------------------------------------------------------------ state updates */
 function onState(m) {
   snap = m;
+  for (const f of window.onStateHooks) { try { f(m); } catch (e) { console.error(e); } }   // extra scripts
   const tr = m.track;
   if (m.driver === myId) setPill("pLink", "ok", "Connected");
   else setPill("pLink", "bad", "Viewing only - another console drives");
@@ -166,6 +271,8 @@ function onState(m) {
   $("pCam").title = m.camera_error || "";
   $("pFps").textContent = `${m.fps.toFixed(0)} fps`;
   $("pLat").textContent = `${m.latency} ms`;
+  $("viewerBar").hidden = myId === null || m.driver === myId;
+  updateStatus(m);
 
   $("banner").hidden = !m.estop;
   const tag = $("modeTag");
@@ -259,6 +366,50 @@ function onState(m) {
     toast(ev.text, ev.level);
     if (ev.rumble) rumble();
   }
+  emit("state", m);
+}
+
+/* Status strip in the header: what the car is doing, readable from across the room. Optional parts (model,
+   safety, odometry, gaze, obstacle, session) appear only when the server sends them. */
+const AUTO_TEXT = { follow: "following", memory: "following its memory", search: "searching", blocked: "waiting: obstacle",
+                    checking: "checking an obstacle", end: "end of line", lost: "line lost", idle: "starting" };
+function setSt(id, text, state) {
+  const el = $(id), b = el.querySelector("b");
+  if (b.textContent !== text) b.textContent = text;
+  if (state !== undefined) el.dataset.state = state;
+}
+function modelLabel() {
+  const model = cfg.auto_model !== undefined ? cfg.auto_model : cfg.vision_mode === "simple" ? "pid" : "pursuit";
+  return cfg.auto_safety !== undefined ? `${model} s${cfg.auto_safety}` : model;
+}
+function updateStatus(m) {
+  const mode = m.estop ? "stop" : !m.link ? "nolink" : m.mode === "auto" ? "auto" : "manual";
+  setSt("stMode", { stop: "Stopped", nolink: "No link", auto: "Autopilot", manual: "Manual" }[mode], mode);
+  const auto = m.mode === "auto";
+  setSt("stAuto", auto ? (AUTO_TEXT[m.auto_state] || m.auto_state) : m.line_ready ? "ready to start" : "off",
+        auto ? (["search", "lost", "blocked"].includes(m.auto_state) ? "warn" : "ok") : m.line_ready ? "ready" : "");
+  setSt("stModel", modelLabel());
+  const vodo = m.vodo && typeof m.vodo.speed_mps === "number" ? m.vodo.speed_mps : null;
+  setSt("stSpeed", `${Math.round(m.speed)}%` + (vodo !== null ? `  ${vodo.toFixed(2)} m/s` : ""));
+  const lim = auto && m.plan && m.plan.limit ? String(m.plan.limit) : "--";
+  setSt("stLimit", lim, lim !== "--" && lim !== "cruise" ? "warn" : "");
+  $("stLimit").title = "What limits the autopilot speed right now" + (lim !== "--" ? `: ${lim}` : "");
+  const ses = m.session || null;
+  let rec = "off", recState = "";
+  if (ses && ses.active) { rec = `REC ${Math.floor(ses.active.secs)} s`; recState = "on"; }
+  else if (m.rec) { rec = `camera ${m.rec.secs} s`; recState = "on"; }
+  else if (ses && ses.on) rec = "on engage";
+  setSt("stRec", rec, recState);
+  // optional chips on the video
+  const ob = m.obstacle;
+  $("hObs").hidden = !(ob && ob.cm !== null && ob.cm !== undefined);
+  if (!$("hObs").hidden) $("hObs").textContent = `obstacle ${ob.cm} cm${ob.blocked ? ", waiting" : ""}`;
+  $("hVodo").hidden = vodo === null;
+  if (vodo !== null) $("hVodo").textContent = `odo ${vodo.toFixed(2)} m/s${m.vodo.moving === false ? " (still)" : ""}`;
+  const gz = m.gaze;
+  $("hGaze").hidden = !gz || gz.active === false || gz.on === false;
+  if (gz) $("hGaze").textContent = "gaze " + (typeof gz === "object" ? (gz.state || gz.mode || "on") : String(gz));
+  $("hRec").hidden = !(ses && ses.active);
 }
 
 function toast(text, level) {
@@ -299,6 +450,7 @@ $("cLine").onclick = act.camLine;
 $("cSave").onclick = () => send({ t: "cam_save_line" });
 $("cSetCenter").onclick = () => send({ t: "cam_set_center" });
 $("btnHelp").onclick = () => $("help").showModal();
+$("btnTake").onclick = () => send({ t: "take_control" });
 document.addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (b) b.blur();
@@ -480,77 +632,8 @@ function drawPlan(p, auto) {
   $("pPlanLat").textContent = p.latency + " ms";
 }
 
-/* ------------------------------------------------------------ camera calibration (tilt + field of view from tape strips) */
-let calib = null;   // { dist: [cm...], marks: [{v, d_cm}] } while the user is clicking the strips
-let marksOn = false;   // show the orange D1 / D2 lines on the camera view (also when the dialog is closed)
-try { marksOn = localStorage.getItem("marksOn") === "1"; } catch (e) {}
-try { for (const id of ["cD1", "cD2"]) { const v = localStorage.getItem(id); if (v) $(id).value = v; } } catch (e) {}
-
-function markValues() {
-  const two = $("cTwo").checked;
-  return [+$("cD1").value, two ? +$("cD2").value : null].filter((x) => x >= 10 && x <= 150);
-}
-function pushMarks() {   // orange lines: where the car thinks D1 / D2 are
-  const show = marksOn || calib || ($("calibDlg").open && $("cShow").checked);
-  send({ t: "ring_marks", d_cm: show ? markValues() : [] });
-  $("btnMarks").setAttribute("aria-pressed", String(!!marksOn));
-  try { localStorage.setItem("cD1", $("cD1").value); localStorage.setItem("cD2", $("cD2").value); } catch (e) {}
-}
-function endCalibration() {
-  calib = null;
-  $("stage").classList.remove("calibrating");
-  $("stage").removeAttribute("data-hint");
-  pushMarks();
-}
-function calibHint() {
-  const n = calib.marks.length, d = calib.dist[n];
-  $("stage").dataset.hint = `Click the middle of tape strip ${n + 1} (${d} cm from the lens)  -  Esc to cancel`;
-}
-$("btnMarks").onclick = () => { marksOn = !marksOn; try { localStorage.setItem("marksOn", marksOn ? "1" : "0"); } catch (e) {} pushMarks(); };
-$("cShow").onchange = () => { marksOn = $("cShow").checked; try { localStorage.setItem("marksOn", marksOn ? "1" : "0"); } catch (e) {} pushMarks(); };
-for (const id of ["cD1", "cD2", "cTwo"]) $(id).addEventListener("input", pushMarks);
-$("hCalib").onclick = () => $("btnCalibCam").click();
-$("btnCalibCam").onclick = () => {
-  $("cH").value = cfg.cam_height_cm !== undefined ? cfg.cam_height_cm : 12;
-  $("cShow").checked = true; marksOn = true;                 // the point of the dialog is to SEE where D1 / D2 fall
-  $("calibPreview").src = `/stream/raw?_=${Date.now()}`;
-  $("calibDlg").showModal();
-  pushMarks();
-};
-$("calibDlg").addEventListener("close", () => { $("calibPreview").removeAttribute("src"); pushMarks(); });
-$("cCancel").onclick = () => $("calibDlg").close();
-$("cTwo").onchange = () => { $("cD2").disabled = !$("cTwo").checked; pushMarks(); };
-$("cStart").onclick = () => {
-  const H = +$("cH").value, D1 = +$("cD1").value, D2 = +$("cD2").value, two = $("cTwo").checked;
-  if (!(H >= 3 && H <= 40) || !(D1 >= 10 && D1 <= 150) || (two && (!(D2 >= 10 && D2 <= 150) || D2 === D1))) {
-    toast("Check the numbers: H 3-40 cm, distances 10-150 cm and different from each other.", "warn");
-    return;
-  }
-  setParam("cam_height_cm", H);
-  if (!cfg.show_rings) setParam("show_rings", true);
-  if (view !== "raw" && view !== "overlay") setView("overlay");
-  calib = { dist: two ? [D1, D2] : [D1], marks: [] };
-  $("calibDlg").close();
-  $("stage").classList.add("calibrating");
-  pushMarks();
-  calibHint();
-};
-$("stage").addEventListener("click", (e) => {
-  if (!calib) return;
-  const img = $("feed"), r = img.getBoundingClientRect();
-  const nw = img.naturalWidth || 640, nh = img.naturalHeight || 480;
-  const scale = Math.min(r.width / nw, r.height / nh), dh = nh * scale;
-  const v = clamp((e.clientY - (r.top + (r.height - dh) / 2)) / dh, 0, 1);
-  calib.marks.push({ v, d_cm: calib.dist[calib.marks.length] });
-  if (calib.marks.length < calib.dist.length) { calibHint(); return; }
-  if (calib.marks.length === 1) send({ t: "calibrate_pitch", v: calib.marks[0].v, distance_cm: calib.marks[0].d_cm });
-  else send({ t: "calibrate_geometry", marks: calib.marks });
-  endCalibration();
-});
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") endCalibration(); });
+/* ------------------------------------------------------------ camera calibration: see calib.js ([B]) */
 $("btnRings").onclick = () => { setParam("show_rings", !cfg.show_rings); syncCfg(); };
-// after a reconnect (or a page reload) the server has forgotten the lines: send them again
-const resendMarks = () => { if (marksOn) pushMarks(); };
 /* ------------------------------------------------------------ chart */
 const chart = $("chart"), cctx = chart.getContext("2d");
 const hist = { err: [], steer: [], speed: [] };
@@ -591,6 +674,13 @@ function typing(e) {
   return t.tagName === "SELECT" || t.tagName === "TEXTAREA" || (t.tagName === "INPUT" && t.type !== "range" && t.type !== "checkbox");
 }
 window.addEventListener("keydown", (e) => {
+  // the emergency stop works everywhere, also with a dialog open (not while typing a space in a text box)
+  // (a space means nothing in a number box, e.g. the calibration dialog's first field, which gets the focus)
+  if (e.code === "Space" && (!typing(e) || e.target.type === "number")) {
+    e.preventDefault();
+    if (!e.repeat) act.estop();
+    return;
+  }
   if (typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.target.closest && e.target.closest("dialog")) return;
   const c = e.code;
@@ -598,8 +688,8 @@ window.addEventListener("keydown", (e) => {
   if (e.repeat) return;
   keys.add(c);
   switch (c) {
-    case "Space": act.estop(); break;
     case "KeyR": act.reset(); break;
+    case "KeyN": send({ t: "session_mark" }); break;
     case "KeyP": act.auto(); break;
     case "KeyH": act.horn(); break;
     case "KeyM": act.stopMusic(); break;
@@ -692,6 +782,22 @@ setInterval(loop, 40);
 
 window.addEventListener("gamepadconnected", (e) => toast("Controller connected: " + e.gamepad.id.slice(0, 40)));
 window.addEventListener("gamepaddisconnected", () => toast("Controller disconnected", "warn"));
+
+/* ------------------------------------------------------------ what the other scripts can use
+   (calib.js, autopilot.js, sessions.js are loaded after this file) */
+window.send = send;
+window.$ = $;
+window.toast = toast;
+window.setParam = setParam;
+window.G7 = {
+  send, $, toast, setParam, syncCfg, setView, esc, clamp,
+  on(kind, fn) { (hooks[kind] = hooks[kind] || []).push(fn); },
+  get cfg() { return cfg; },
+  get snap() { return snap; },
+  get params() { return params; },
+  get myId() { return myId; },
+  get view() { return view; },
+};
 
 connect();
 })();

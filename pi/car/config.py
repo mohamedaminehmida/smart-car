@@ -25,8 +25,24 @@ PARAMS = [
     Param("manual_speed", 60, "Speed", "Manual top speed (%)", 10, 100, 1, "int"),
     Param("auto_speed", 35, "Speed", "Autopilot cruise (%)", 10, 100, 1, "int"),
     Param("min_drive", 18, "Speed", "Min. motor power (%)", 0, 50, 1, "int",
-          hint="Below this the motors stall, so any non-zero command is lifted to it."),
+          hint="Lowest power that keeps the car ROLLING once it moves: any non-zero command is lifted to it. Starting from standstill needs more (static friction): that is the start kick below, not this. The drive calibration (visual odometry) shows the real value."),
     Param("accel", 400, "Speed", "Acceleration (%/s)", 50, 2000, 10, "int"),
+    # === [A] start-up assist (static friction) & visual odometry: new Params go below this line ===
+    Param("start_mode", "kick", "Speed", "Start-up assist", kind="choice", choices=("kick", "shimmy", "off"),
+          hint="A standing car needs more power to start than to keep rolling. kick = a short burst of power when a wheel starts from standstill. shimmy = the same burst while the steering wiggles (servo) or the wheels alternate (differential): less lurch forward. off = no help."),
+    Param("start_kick_pct", 45, "Speed", "Start kick power (%)", 0, 100, 1, "int",
+          hint="Power of the burst that unsticks the car. Raise it if the car still does not start; lower it if it jumps forward. Commands above it are not changed."),
+    Param("start_kick_ms", 200, "Speed", "Start kick duration (ms)", 0, 600, 10, "int",
+          hint="How long the burst lasts, before the power glides down to the command (about 0.1 s more)."),
+    Param("start_shimmy_deg", 12, "Speed", "Shimmy steering wiggle (deg)", 0, 25, 1, "int",
+          hint="Shimmy mode with the steering servo: how far the front wheels wiggle left and right during the burst."),
+    Param("stall_s", 0.35, "Speed", "Stuck detection (s)", 0.1, 2.0, 0.05,
+          hint="Needs the camera speed measurement: when the wheels are powered but the floor has not moved for this long, the car is kicked again, a little harder."),
+    Param("stall_retries", 3, "Speed", "Stuck: kicks before giving up", 0, 10, 1, "int",
+          hint="After this many extra kicks without moving, a warning is shown (battery low, or minimum power too low)."),
+    Param("vodo_enabled", True, "Speed", "Measure the speed with the camera", kind="bool",
+          hint="Visual odometry: the floor sliding under the camera gives the real speed (no wheel sensors on this car). Used to detect a stuck car and to calibrate 'Car speed at 100%'. About 1-2 ms per frame on the Pi."),
+    # === [A] end ===
     Param("turn_slowdown", 0.5, "Speed", "Slow down in turns (simple mode)", 0, 1, 0.05),
     Param("min_speed_ratio", 0.45, "Speed", "Min. speed in turns (simple mode)", 0.1, 1, 0.05),
     Param("diff_assist", 0.0, "Speed", "Wheel assist (servo mode only)", 0, 0.6, 0.05,
@@ -113,8 +129,32 @@ PARAMS = [
           hint="Shorter = tight curves are fitted better; longer = earlier warning of what is coming."),
     Param("tophat_min", 25, "Geometry", "Tape contrast needed (0-255)", 5, 80, 1, "int",
           hint="How much brighter than its surroundings the tape must be. Lower if the tape is not found."),
-    Param("cam_calib_tilt", 90, "Geometry", "Tilt servo angle when calibrated", 0, 180, 1, "int",
-          hint="Set automatically when you calibrate. If the tilt moves away from it, the metric values are wrong."),
+    Param("cam_calib_tilt", 120, "Geometry", "Tilt servo angle when calibrated", 0, 180, 1, "int",
+          hint="Tilt angle at which the camera angle (cam_pitch_deg) was measured. Set by the calibration; other tilts are converted with the tilt gain."),
+    # === [B] camera pose & calibration: new Params go below this line ===
+    Param("cam_calib_pan", 90.0, "Geometry", "Pan servo angle that looks straight ahead", 0, 180, 0.5,
+          hint="Pan angle at which the camera looks along the car's axis (yaw 0). Found by the calibration "
+               "('Straight ahead' step); every other pan angle is measured from it."),
+    Param("cam_tilt_gain", 1.0, "Geometry", "Camera pitch per tilt-servo degree", -2.0, 2.0, 0.01,
+          hint="+1: one servo degree more = one degree more towards the floor; negative if the servo is mounted the "
+               "other way round. Measured by the calibration ('Tilt gain' step), so distances stay right when the head tilts."),
+    Param("cam_pan_gain", -1.0, "Geometry", "Camera yaw per pan-servo degree", -2.0, 2.0, 0.01,
+          hint="-1: one servo degree more = one degree more to the LEFT. Measured by the calibration ('Pan gain' "
+               "step), so positions stay right when the head pans."),
+    Param("cam_servo_lag_s", 0.08, "Geometry", "Head servo lag (s)", 0.0, 0.5, 0.01,
+          hint="Time between a head command and the picture moving (servo + camera delay). Each frame is measured "
+               "with the angles the head had this long before it was received. Measured by the calibration ('Servo lag' step)."),
+    Param("cam_lens_arm_cm", 2.0, "Geometry", "Lens in front of the tilt axis (cm)", 0.0, 6.0, 0.1,
+          hint="Lever arm of the head: distance from the tilt servo's axis to the lens, along the viewing direction. "
+               "The lens moves on it when the head tilts (2 cm lowers it by 0.6 cm between 20 and 40 deg). "
+               "About 2 cm on the Freenove head; measure yours with a ruler."),
+    Param("cam_pan_arm_cm", 0.0, "Geometry", "Tilt axis in front of the pan axis (cm)", -3.0, 5.0, 0.1,
+          hint="Horizontal distance from the pan servo's axis to the tilt servo's axis (0 when the tilt axis is right "
+               "above the pan axis, as on the Freenove bracket). Moves the lens sideways when the head pans."),
+    Param("cam_calib_done", 0, "Geometry", "Calibration steps done (set by the calibration)", 0, 127, 1, "int",
+          hint="1 lens height, 2 tilt + field of view, 4 straight ahead, 8 tilt gain, 16 pan gain, 32 servo lag, "
+               "64 checked. Set by the calibration dialog; 0 = not calibrated."),
+    # === [B] end ===
     # --- autopilot (path follower) ----------------------------------------
     Param("car_speed_mps", 0.5, "Autopilot", "Car speed at 100% power (m/s)", 0.1, 2.0, 0.05,
           hint="Measure: drive 1 m at 100% and time it. It sets sideways-acceleration limits and the latency compensation."),
@@ -141,6 +181,19 @@ PARAMS = [
     Param("min_line_cm", 12, "Autopilot", "Shortest line segment accepted (cm)", 8, 40, 1, "int",
           hint="A short bright spot (a reflection) is not a line. Raise it if the car follows spots."),
     Param("end_of_line_cm", 40, "Autopilot", "Stop when the line ends within (cm)", 15, 80, 1, "int"),
+    # === [C1] autopilot models & safety/speed knob: new Params go below this line ===
+    Param("auto_model", "hybrid", "Autopilot", "Following model", kind="choice",
+          choices=("hybrid", "predictive", "stanley", "pursuit", "cautious"),
+          hint="How the autopilot follows the line (all share the same memory of the line, and can be switched while "
+               "driving). hybrid = predictive steering, pure pursuit in sharp corners (best in the simulator). "
+               "predictive = tries ~100 steering plans (and 3 speeds) over the next 40 cm and drives the best. "
+               "stanley = corrects the front axle's distance and angle to the line. pursuit = the previous autopilot. "
+               "cautious = slow, stops and looks when unsure (very bad lighting)."),
+    Param("auto_safety", 50, "Autopilot", "Safety / speed (%)", 0, 100, 1, "int",
+          hint="One knob for how carefully the autopilot drives. 50 = as tuned (the values above). Towards 100: slower "
+               "cruise and bends, earlier braking, stricter about what counts as the line, shorter driving on memory. "
+               "Towards 0: faster (up to 1.3 x the cruise speed) and more trusting. See README for the full table."),
+    # === [C1] end ===
     # --- obstacles: distance sensor ("radar") + camera -----------------------
     Param("sonic_enabled", True, "Obstacles", "Use the distance sensor (ultrasonic)", kind="bool",
           hint="The kit's ultrasonic module, read through the shield. Without a sensor fitted it simply never reports anything."),
@@ -152,6 +205,28 @@ PARAMS = [
     Param("obstacle_learned", True, "Obstacles", "Use the learned obstacle colour (pi/models/obstacle_colour.npz)", kind="bool"),
     Param("obstacle_stop_cm", 18, "Obstacles", "Stop this far before an obstacle (cm)", 5, 60, 1, "int",
           hint="The autopilot slows down so it can stop here, waits while the obstacle is there, and drives on once it is gone."),
+    # === [D] autopilot session recording & interface: new Params go below this line ===
+    Param("session_record", True, "Sessions", "Record every autopilot run", kind="bool",
+          hint="Each time the autopilot engages, the camera video, the tracking view and ~20 lines per second of data "
+               "(speed, steering, plan, detection) are saved in pi/recordings/sessions/ until it stops. Download the zip "
+               "from the Sessions card and analyse it with tools/session_report.py. Never slows the driving: frames are "
+               "dropped if the SD card is too slow."),
+    Param("session_video", "raw+overlay", "Sessions", "Videos saved with each run", kind="choice",
+          choices=("raw+overlay", "overlay", "raw", "none"),
+          hint="raw = the plain camera (also training data for the tape detector), overlay = the Tracking view with a "
+               "HUD (state, speed, steering, speed limit). Fewer videos = less CPU and SD card space (~10 MB per minute each)."),
+    Param("session_fps", 10, "Sessions", "Video frames per second", 2, 20, 1, "int",
+          hint="10 is enough to see what happened; more costs CPU on the Pi (the encoding runs beside the driving)."),
+    Param("session_preroll_s", 1.5, "Sessions", "Also keep the seconds before engaging (s)", 0, 4, 0.5,
+          hint="The video and data then start a little before the autopilot, to see how the car was placed on the "
+               "line. Costs ~20 MB of memory per second kept at 10 fps; 0 = off."),
+    Param("session_keep", 20, "Sessions", "Runs kept on the car", 1, 200, 1, "int",
+          hint="The oldest runs are deleted beyond this number, so the SD card never fills up."),
+    Param("session_max_min", 15, "Sessions", "Stop the videos after (min)", 1, 60, 1, "int",
+          hint="A forgotten autopilot does not fill the card: the data continue, the videos stop."),
+    Param("session_min_free_mb", 300, "Sessions", "Keep this much SD card free (MB)", 100, 4000, 50, "int",
+          hint="Videos stop when the SD card has less free space than this (the data continue until 60 MB)."),
+    # === [D] end ===
     # --- camera servos ---------------------------------------------------
     Param("cam_pan_min", 20, "Camera", "Pan min (deg)", 0, 90, 1, "int"),
     Param("cam_pan_max", 160, "Camera", "Pan max (deg)", 90, 180, 1, "int"),
@@ -164,6 +239,32 @@ PARAMS = [
     Param("cam_center_tilt", 90, "Camera", "Centre tilt (deg)", 0, 180, 1, "int"),
     Param("line_pan", 90, "Camera", "Line-view pan (deg)", 0, 180, 1, "int"),
     Param("line_tilt", 120, "Camera", "Line-view tilt (deg)", 0, 180, 1, "int"),
+    # === [C2] active camera (gaze) & glare handling: new Params go below this line ===
+    Param("auto_gaze", False, "Camera", "Autopilot moves the camera (look into bends, closer in glare)", kind="bool",
+          hint="The autopilot turns the camera towards where the line is expected (bends, corners), tilts it down to "
+               "look closer and slows down when reflections clutter the picture, and looks left and right when the "
+               "line is lost. Off by default: not yet tested on the car. Calibrate the camera first (pan and tilt "
+               "gains), try it at low speed, and switch it off if the head jitters. A manual camera move pauses it."),
+    Param("gaze_max_deg", 25, "Camera", "Gaze: max head turn into a bend (deg)", 5, 45, 1, "int",
+          hint="The camera turns at most this much left or right of the line view. Larger sees tighter corners "
+               "earlier, but the near line can leave the picture."),
+    Param("gaze_gain", 0.6, "Camera", "Gaze: how far towards the bend to look", 0.2, 1.0, 0.05,
+          hint="1 = the middle of the picture aims at the line ahead; less keeps more of the near line in view."),
+    Param("gaze_look_cm", 50, "Camera", "Gaze: aim at the line this far ahead (cm, at standstill)", 30, 90, 1, "int",
+          hint="Grows by half a second of travel at speed. Farther = turns towards a bend earlier."),
+    Param("gaze_closeup_deg", 10, "Camera", "Close-up: tilt down in glare by (deg)", 0, 25, 1, "int",
+          hint="When reflections clutter the picture the camera looks closer (the tape is bigger, the far "
+               "reflections leave the picture). 0 = never tilt."),
+    Param("gaze_clutter_on", 0.5, "Camera", "Close-up when clutter is above", 0.2, 0.95, 0.05,
+          hint="Clutter (0-1, shown in the camera card) = many scattered bright blobs and streaks besides the tape. "
+               "Clean floor about 0-0.1, soft ceiling reflections about 0.3-0.4, scattered reflections 0.5+. "
+               "The view must stay well below this for a while before the camera comes back up."),
+    Param("gaze_glare_on", 0.08, "Camera", "Close-up when this much of the floor is burnt out", 0.01, 0.4, 0.01,
+          hint="Fraction of the floor in the picture that is burnt-out white (windows, lamps), tape not counted."),
+    Param("gaze_glare_speed", 0.6, "Camera", "Speed in the close-up view (x cruise)", 0.3, 1.0, 0.05,
+          hint="Looking closer means seeing less far ahead: the autopilot slows down to this fraction of its cruise "
+               "speed, and speeds up again when the view is clean."),
+    # === [C2] end ===
     Param("cam_hflip", False, "Camera", "Mirror image (needs restart)", kind="bool"),
     Param("cam_vflip", False, "Camera", "Flip image upside-down (needs restart)", kind="bool"),
     Param("cam_yuv", "YUYV", "Camera", "USB camera colour decoding", kind="choice",
@@ -179,7 +280,7 @@ SPEC = {p.key: p for p in PARAMS}
 
 # Settings are saved with every key, so a new default would never reach a car that already saved the old one.
 # When a default changes meaning, add its key here: it is dropped from files saved by an older version.
-CONFIG_VERSION = 4
+CONFIG_VERSION = 5
 MIGRATIONS = {
     4: ("cam_center_pan", "cam_center_tilt"),               # camera rest position is the servos' own 90/90 again
     2: ("vision_mode", "steer_slew", "gain_speed_comp"),   # tape detector became the default; steering rework
@@ -245,6 +346,10 @@ class Config:
             if saved_version < version:
                 for key in keys:
                     data.pop(key, None)
+        if saved_version < 5 and not data.get("cam_calibrated"):
+            # The geometry now follows the head (pitch = cam_pitch_deg at cam_calib_tilt, + gain x tilt change).
+            # An uncalibrated car's 20 deg default describes the LINE VIEW (tilt 120), as before: forget the old 90.
+            data.pop("cam_calib_tilt", None)
         for k, v in data.items():
             if k in SPEC:
                 self._v[k] = _coerce(SPEC[k], v)
@@ -265,7 +370,7 @@ class Config:
 
 def params_for_ui():
     return [
-        {"key": p.key, "group": p.group, "label": p.label, "lo": p.lo, "hi": p.hi,
+        {"key": p.key, "group": p.group, "label": p.label, "lo": p.lo, "hi": p.hi, "default": p.default,
          "step": p.step, "kind": p.kind, "choices": list(p.choices), "hint": p.hint}
         for p in PARAMS
     ]

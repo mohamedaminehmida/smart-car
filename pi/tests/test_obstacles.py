@@ -120,6 +120,8 @@ def test_the_autopilot_slows_then_waits_before_an_obstacle_and_drives_on_when_it
 
 def test_a_camera_only_obstacle_is_checked_by_raising_the_head(tmp_path):
     core = _core(tmp_path, sonic_mount="head")
+    core.pan = core.pan_t = float(core.cfg["line_pan"])        # driving: the head looks down at the line
+    core.tilt = core.tilt_t = float(core.cfg["line_tilt"])
     cam = {"distance_m": 0.19, "kind": "cardboard_box", "hits": 4}
     t = 200.0
     for i in range(5):                                                # floor echo: the sensor works, sees no obstacle
