@@ -59,7 +59,9 @@
         </div>
         <button class="learn toggle" id="btnMarks" aria-pressed="false" title="Show the distances D1 and D2 (from the calibration dialog) as orange lines on the camera view">D1 &middot; D2</button>
         <button class="learn toggle" id="btnRings" aria-pressed="true" title="Show / hide the distance rings (25, 50, 75, 100 cm) on the camera views">Distances</button>
-        <button class="learn" id="btnCalibCam" title="Guided camera calibration: lens height, tilt, field of view and how the head servos turn the camera">Calibrate camera</button>
+        <button class="learn" id="btnCalibCam" title="Smart camera calibration: the car measures its own camera and head from a straight tape (about 30 s)">Calibrate camera</button>
+        <!-- === [G] recalibrate after the camera was taken off and put back === -->
+        <button class="learn" id="btnRecal" title="The camera was taken off and put back (it is held by a pin): re-measure only how it sits on its bracket, in about 10 s">Recalibrate</button>
         <button class="learn" id="btnLearn" title="Put the tape under the centre of the view, then press">Learn tape</button>
         <button class="learn toggle" id="btnRec" aria-pressed="false" title="Record the raw camera to pi/recordings/ (training data for the tape detector: tools/tape_label.py)">&#9679; Rec</button>
         <button class="icon" id="btnFull" title="Fullscreen (F)">&#x26F6;</button>
@@ -160,6 +162,21 @@
           <input type="range" id="sSafety" min="0" max="100" step="1" value="50" aria-label="Safety (left) to speed (right)">
         </label>
         <div class="ap-scale"><span>Safe</span><span id="apCruise">cruise --</span><span>Fast</span></div>
+        <!-- === [T] speed mode (guide / normal / race), effective top speed, override, tracking state === -->
+        <div class="tk-ctrl" id="tkCtrl">
+          <div class="tk-modes" role="group" aria-label="Speed mode" title="guide = walking pace for a person following the car, gentle starts and stops. normal = Autopilot speed with the Safety / speed knob. race = as fast as the bends, the braking distance and the camera allow.">
+            <button type="button" data-mode="guide">Guide</button>
+            <button type="button" data-mode="normal">Normal</button>
+            <button type="button" data-mode="race">Race</button>
+          </div>
+          <div class="tk-row">
+            <span id="tkTop">top speed --</span>
+            <label title="Your own top speed in m/s, in any mode (empty or 0 = use the mode's speed). Bends, braking distance and obstacles still slow the car down.">override
+              <input type="number" id="tkOverride" min="0" max="2" step="0.05" placeholder="off"> m/s</label>
+            <button type="button" id="tkRecommended" title="Guide mode at the recommended walking pace (0.35 m/s), no override">Recommended</button>
+          </div>
+          <p class="tk-state" id="tkState" aria-live="polite"></p>
+        </div>
       </div>
       <div class="actions">
         <button class="nitro" id="btnNitro"><b>NITRO</b><small>hold &middot; <kbd>Shift</kbd> &middot; R1</small></button>
@@ -175,6 +192,8 @@
         <div class="mini-btns">
           <button id="cCenter" title="C">Centre</button>
           <button id="cLine" title="L">Line view</button>
+          <!-- === [G] auto view === -->
+          <button id="cAuto" title="Compute the best line view from the calibrated geometry (steepest view that still sees the stopping distance, no walls in the picture), save it as the Line view and go there">Auto view</button>
         </div>
       </div>
       <div class="cam-body">
@@ -185,6 +204,8 @@
           <button class="wide-btn" id="cSetCenter" title="Use the current camera position as the centre">Set current as centre</button>
           <button class="wide-btn" id="cSave">Save as Line view</button>
           <p class="hint">Arrow keys or right stick move the camera. Move it until it looks straight ahead, press "Set current as centre", then aim it at the floor and save the line view.</p>
+          <!-- === [G] auto view explanation === -->
+          <p class="hint" id="autoViewInfo" hidden></p>
           <!-- === [C2] active camera (gaze) controls go here === -->
           <div class="trow gaze" id="gazeBox">
             <label class="toggle" title="In autopilot the camera turns towards bends, looks closer (and the car slows down) when reflections clutter the picture, and looks left and right when the line is lost. A manual camera move pauses it for a few seconds. Settings: Tuning, Camera.">
@@ -251,9 +272,14 @@
 
 <dialog id="calibDlg">
   <div class="cal-head"><h2>Calibrate the camera</h2><span class="cal-pose mono" id="calPose">yaw -- &middot; pitch --</span></div>
-  <p class="hint">The car reads distances from the picture. For that it needs the lens <b>height</b>, the camera's <b>tilt</b> and
-  <b>field of view</b>, and how the pan / tilt servos turn the camera, so the distances stay right when the head moves.
-  Do the steps in order; each one can be skipped (the default stays) or redone. The car never drives during the calibration.</p>
+  <!-- === [G] smart calibration: three ways, the first one is the normal one === -->
+  <div class="cal-modes" id="calModes" role="tablist">
+    <button data-mode="smart" role="tab">Smart calibration</button>
+    <button data-mode="remount" role="tab">Recalibrate (camera remounted)</button>
+    <button data-mode="manual" role="tab">Manual steps</button>
+  </div>
+  <p class="hint" id="calManualIntro">The older step-by-step procedure (strips at measured distances). Do the steps in order; each one can be
+  skipped (the default stays) or redone. The car never drives during the calibration.</p>
   <ol class="cal-steps" id="calSteps">
     <li data-step="height"><b>1</b> Lens height</li>
     <li data-step="pitch_fov"><b>2</b> Tilt + view</li>
@@ -265,6 +291,21 @@
   </ol>
   <div class="calib-top">
     <div class="cal-panels">
+      <section class="smart-panel" id="smartPanel">
+        <p id="smartIntro"></p>
+        <ol class="smart-todo" id="smartTodo"></ol>
+        <div class="calib-grid">
+          <label>Tape width (cm)<input id="smartTape" type="number" min="1" max="15" step="0.1"></label>
+          <label>Lens height by ruler (cm, optional)<input id="smartH" type="number" min="3" max="40" step="0.1" placeholder="not needed"></label>
+          <label class="chk" id="smartBoardBox" title="Print the chessboard with tools/calib_target.py (A4, 100 % scale) and lay it flat on the floor beside the tape, in view: it pins down the field of view."><input type="checkbox" id="smartBoard"> Printed target on the floor</label>
+        </div>
+        <div class="smart-result" id="smartResult" hidden>
+          <div class="smart-score"><b id="smartScore">--</b><span id="smartVerdict"></span></div>
+          <ul class="smart-checks" id="smartChecks"></ul>
+          <table class="smart-values mono" id="smartValues"></table>
+          <p class="hint" id="smartView"></p>
+        </div>
+      </section>
       <section class="cal-panel" data-step="height">
         <p>Put the head where you will drive with it (usually <b>Line view</b>: the floor about 15-70 cm ahead is in the picture),
         and do not move it until step 2 is done. With a ruler, measure from the floor to the <b>middle of the lens</b>.</p>

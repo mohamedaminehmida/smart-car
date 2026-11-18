@@ -8,7 +8,13 @@
 For each run it writes report.html next to the run's files: plots of speed, steering, line offset, detection
 quality (confidence, clutter, glare) and the autopilot state against time, the events, the settings that differ
 from the defaults, and pictures of the key moments (start, each time the line was lost, obstacles, marks, end)
-taken from overlay.mp4. With several runs, index.html compares them side by side (model, safety, speed, offset).
+taken from the overlay video. With several runs, index.html compares them side by side (model, safety, speed, offset).
+
+Runs recorded with the richer format (detector.jsonl, system.jsonl, round 4) also get: what the detector saw
+against time (candidates and their scores, the margin between the chosen line and the next one, alternatives,
+evidence, blur, floor limit), the camera exposure / gain / light, the vision time and the control-loop jitter, the
+Pi's temperature and throttling, the calibration state and the exact software version, the detector's candidates at
+each key moment, and the commands to replay the run with tools/replay.py (links to replay videos found next to it).
 
 Why: the team tests on the track, we fix the code elsewhere. The report shows WHERE and WHY a run went wrong
 (e.g. the line got lost right after a bend where the clutter was high and the speed was still 40 %).
@@ -33,6 +39,7 @@ try:
 except ImportError:          # pictures are optional
     cv2 = None
 
+VIDEO_NAMES = ("overlay.avi", "overlay.mp4", "raw.avi", "raw.mp4")     # AVI since round 4 (crash-safe)
 STATE_COLORS = {"follow": "#3ddc97", "memory": "#38e1ff", "search": "#ffb347", "lost": "#ff4d5e", "end": "#9b8cff",
                 "blocked": "#ff7b47", "checking": "#d65cff", "manual": "#5d6a85", "idle": "#8b99b5"}
 LOSS_STATES = ("search", "lost", "memory")
@@ -107,7 +114,10 @@ class Session:
         self.summary = read_json(os.path.join(folder, "summary.json")) or {}
         self.rows = read_jsonl(os.path.join(folder, "telemetry.jsonl"))
         self.events = read_jsonl(os.path.join(folder, "events.jsonl"))
+        self.det = read_jsonl(os.path.join(folder, "detector.jsonl"))       # [R] richer recording (may be absent)
+        self.sys = read_jsonl(os.path.join(folder, "system.jsonl"))
         self.rows.sort(key=lambda r: r.get("t", 0))
+        self.det.sort(key=lambda r: r.get("t", 0))
         cfg = self.meta.get("config") or {}
         self.car_mps = float(cfg.get("car_speed_mps") or 0.5)
 
@@ -334,7 +344,7 @@ def key_moments(s, limit=12):
 def contact_sheet(s, width=320):
     if cv2 is None:
         return '<p class="note">Install OpenCV (pip install opencv-python-headless) to see pictures of the key moments.</p>'
-    video = next((os.path.join(s.folder, v) for v in ("overlay.mp4", "raw.mp4") if os.path.isfile(os.path.join(s.folder, v))), None)
+    video = next((os.path.join(s.folder, v) for v in VIDEO_NAMES if os.path.isfile(os.path.join(s.folder, v))), None)
     if video is None:
         return '<p class="note">No video in this run (session_video = none, or the SD card was full).</p>'
     cap = cv2.VideoCapture(video)
@@ -359,6 +369,149 @@ def contact_sheet(s, width=320):
     cap.release()
     note = f'<p class="note">From {os.path.basename(video)}. Open the video in VLC to watch the whole run (time 0 of the video = {v0:+.1f} s).</p>'
     return (f'<div class="sheet">{"".join(tiles)}</div>' if tiles else '<p class="note">Could not read the video.</p>') + note
+
+
+# -- what the detector saw, the Pi's health, replay ([R], round 4) ------------------------------------------
+def _col(rows, getter):
+    out = []
+    for r in rows:
+        try:
+            v = getter(r)
+        except (KeyError, TypeError, IndexError, AttributeError):
+            v = None
+        out.append(None if v is None else float(v))
+    return out
+
+
+def _any(vals):
+    return any(v is not None and abs(v) > 1e-9 for v in vals)
+
+
+def detector_panels(s):
+    """SVG panels from detector.jsonl (one row per camera frame)."""
+    d = s.det
+    if not d:
+        return ""
+    t = [r.get("t", 0.0) for r in d]
+    marks = event_marks(s)
+    best = _col(d, lambda r: r["cands"][0]["s"] if r.get("cands") else None)
+    second = _col(d, lambda r: r["cands"][1]["s"] if len(r.get("cands") or []) > 1 else None)
+    margin = [None if a is None or b is None else a - b for a, b in zip(best, second)]
+    panels = [("Line candidates", "score (higher = more tape-like)",
+               [("best", best, "#3ddc97"), ("second", second, "#ffb347"), ("margin best-second", margin, "#9b8cff")],
+               None),
+              ("Candidates and alternatives", "count",
+               [("candidates", _col(d, lambda r: r.get("n_cands")), "#8b99b5"),
+                ("alternatives", _col(d, lambda r: len(r["alts"]) if r.get("alts") else 0), "#d65cff"),
+                ("line found", _col(d, lambda r: 1.0 if r.get("found") else 0.0), "#38e1ff")], (0, None))]
+    quality = [("confidence", _col(d, lambda r: r.get("conf")), "#3ddc97")]
+    for key, label, col in (("blur", "blur", "#ff4d5e"), ("clutter", "clutter", "#ffb347"), ("glare", "glare", "#d65cff")):
+        vals = _col(d, lambda r, k=key: r.get(k))
+        if _any(vals):
+            quality.append((label, vals, col))
+    panels.append(("Detection quality (every frame)", "0 .. 1", quality, (0, 1.05)))
+    floor_v = _col(d, lambda r: r.get("floor_v"))
+    if _any(floor_v):
+        panels.append(("Floor limit", "image row (above = not floor)", [("floor_limit_v", floor_v, "#ff7b47")], (0, None)))
+    ev_keys = sorted({k for r in d for k, v in (r.get("ev") or {}).items() if isinstance(v, (int, float, bool))})
+    if ev_keys:
+        cols = ("#38e1ff", "#3ddc97", "#ffb347", "#d65cff", "#ff4d5e", "#8b99b5")
+        panels.append(("Evidence for the chosen line", "0 .. 1 (true = 1)",
+                       [(k, _col(d, lambda r, k=k: (r.get("ev") or {}).get(k)), cols[i % len(cols)])
+                        for i, k in enumerate(ev_keys[:6])], None))
+    exp = _col(d, lambda r: r["cam"]["exposure_us"] / 1000.0)
+    if _any(exp):
+        panels.append(("Camera exposure", "ms / gain / lux/100",
+                       [("exposure (ms)", exp, "#ffb347"), ("analogue gain", _col(d, lambda r: r["cam"]["again"]), "#38e1ff"),
+                        ("light (lux/100)", _col(d, lambda r: r["cam"]["lux"] / 100.0), "#3ddc97")], (0, None)))
+    panels.append(("Vision time per frame", "ms", [("vision work", _col(d, lambda r: r.get("ms")), "#9b8cff"),
+                                                   ("capture -> start", _col(d, lambda r: r.get("lat")), "#8b99b5")],
+                   (0, None)))
+    return "".join(_svg_panel(t, title, unit, series, yr, marks) for title, unit, series, yr in panels)
+
+
+def health_panels(s):
+    out = []
+    marks = event_marks(s)
+    loop = _col(s.rows, lambda r: r["loop"]["dt_max"])
+    if _any(loop):
+        out.append(_svg_panel(s.t, "Control loop (50 Hz = 20 ms)", "ms", [
+            ("longest time between ticks", loop, "#ff7b47"),
+            ("longest tick work", _col(s.rows, lambda r: r["loop"]["work_max"]), "#38e1ff")], (0, None), marks))
+    if s.sys:
+        t = [r.get("t", 0.0) for r in s.sys]
+        cpu = _col(s.sys, lambda r: r.get("cpu_c"))
+        series = [("CPU temperature (C)", cpu, "#ff4d5e")] if _any(cpu) else []
+        series.append(("load (x10)", _col(s.sys, lambda r: r["load"][0] * 10), "#8b99b5"))
+        series.append(("recorder queue (lines/100)", _col(s.sys, lambda r: r["queue"]["lines"] / 100.0), "#9b8cff"))
+        out.append(_svg_panel(t, "Raspberry Pi", "C / load / queue", series, (0, None), marks))
+    return "".join(out)
+
+
+def health_facts(s):
+    sm = s.summary
+    h = sm.get("health") or {}
+    flags = set(h.get("throttle_flags") or [])
+    for r in s.sys:
+        flags.update(r.get("flags") or [])
+    facts = [("CPU max", _fmt(h.get("cpu_c_max"), " C")),
+             ("Throttling", html.escape(", ".join(sorted(flags))) if flags else "none seen"),
+             ("Loop: longest gap", _fmt(h.get("loop_dt_ms_max"), " ms")),
+             ("Vision: slowest frame", _fmt(h.get("vision_ms_max"), " ms")),
+             ("Detector lines", _fmt(sm.get("detector_rows"), "", 0)),
+             ("Detector lines dropped", _fmt(sm.get("detector_dropped"), "", 0))]
+    return "".join(f'<div class="fact"><small>{k}</small><b>{v}</b></div>' for k, v in facts)
+
+
+def _det_at(s, t):
+    if not s.det:
+        return None
+    return min(s.det, key=lambda r: abs(r.get("t", 0.0) - t))
+
+
+def moments_table(s):
+    """The detector's view at each key moment: found or why not, its candidates, alternatives, evidence."""
+    if not s.det:
+        return ""
+    rows = []
+    for t, label in key_moments(s, limit=16):
+        r = _det_at(s, t)
+        if r is None:
+            continue
+        cands = "; ".join(f'{c.get("s")}' + (f' @{c["b"]}' if c.get("b") else "") for c in (r.get("cands") or [])[:4])
+        alts = "; ".join(f'{a.get("why", "")} ({a.get("score")})' for a in (r.get("alts") or []))
+        ev = ", ".join(f"{k}={v}" for k, v in (r.get("ev") or {}).items())
+        found = "line" if r.get("found") else html.escape(str(r.get("why", "none")))
+        rows.append(f'<tr><td class="num">{r.get("t", 0):+.2f} s</td><td>{html.escape(label)}</td><td>{found}</td>'
+                    f'<td class="num">{_fmt(r.get("conf"), "", 2)}</td><td>{html.escape(cands) or "--"}</td>'
+                    f'<td>{html.escape(alts) or "--"}</td><td>{html.escape(ev) or "--"}</td></tr>')
+    return ("<table><tr><th>Time</th><th>Moment</th><th>Detector</th><th>Conf</th><th>Candidates (score @ box px)</th>"
+            "<th>Alternatives</th><th>Evidence</th></tr>" + "".join(rows) + "</table>")
+
+
+def calib_html(meta):
+    cal = meta.get("calibration") or {}
+    vers = meta.get("versions") or {}
+    if not cal and not vers:
+        return '<p class="note">Not recorded in this run (older format).</p>'
+    items = [(k, v) for k, v in cal.items() if k not in ("wizard",)]
+    items += [(f"software {k}", v) for k, v in vers.items()]
+    items.append(("video format", meta.get("video_format")))
+    return "<table>" + "".join(f"<tr><td><code>{html.escape(str(k))}</code></td><td>{html.escape(str(v))}</td></tr>"
+                               for k, v in items if v is not None) + "</table>"
+
+
+def replay_html(s):
+    """How to re-run this session with today's detector (tools/replay.py), and links to replays found here."""
+    found = sorted(f for f in os.listdir(s.folder) if f.startswith("replay") and f.endswith((".mp4", ".avi", ".json",
+                                                                                              ".jsonl", ".html")))
+    links = "".join(f'<li><a href="{html.escape(f)}">{html.escape(f)}</a></li>' for f in found)
+    cmd = (f"python tools/replay.py {s.folder} --detector tape,simple --video {os.path.join(s.folder, 'replay.mp4')} "
+           f"--json {os.path.join(s.folder, 'replay.json')}")
+    return (f'<p class="note">Re-run this run through the current detectors (same frames, same settings and head pose; '
+            f'add <code>--set key=value</code> to try a change, <code>--pilot hybrid</code> for what a model would have '
+            f'commanded):</p><p><code>{html.escape(cmd)}</code></p>'
+            + (f"<ul>{links}</ul>" if links else '<p class="note">No replay files next to this run yet.</p>'))
 
 
 # -- HTML ------------------------------------------------------------------------------------------------
@@ -462,6 +615,15 @@ def session_html(s, use_svg=False):
     notes = [x for x in (sm.get("video_note"), sm.get("note")) if x]
     if not sm:
         notes.append("No summary.json: the run did not finish properly (power cut or crash?). The data up to the cut are shown.")
+    elif end == "unfinished":
+        notes.append("The program stopped while recording (killed, crashed or power cut): the summary was rebuilt from "
+                     "what was saved when the recorder started again.")
+    if s.det:
+        det_html = ("<h2>What the detector saw</h2><p class=\"note\">From detector.jsonl: one line per camera frame. "
+                    "A small margin between the best and the second candidate = the detector hesitated (reflection?)."
+                    "</p>" + detector_panels(s) + "<h3>The detector at the key moments</h3>" + moments_table(s))
+    else:
+        det_html = ""
     vers = meta.get("versions") or {}
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Run {html.escape(s.name)}</title><style>{CSS}</style></head><body><main>
@@ -476,10 +638,18 @@ def session_html(s, use_svg=False):
 {plots}
 <h2>Key moments</h2>
 {contact_sheet(s)}
+{det_html}
+<h2>Health of the car's computer</h2>
+<div class="facts">{health_facts(s)}</div>
+{health_panels(s)}
 <h2>Events</h2>
 <table><tr><th>Time</th><th>Kind</th><th>What happened</th></tr>{ev_rows}</table>
 <h2>Settings that differ from the defaults</h2>
 {diff_html}
+<h2>Camera calibration and software</h2>
+{calib_html(meta)}
+<h2>Replay</h2>
+{replay_html(s)}
 </main></body></html>"""
 
 

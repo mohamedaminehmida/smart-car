@@ -20,6 +20,20 @@ Automatic steps are small generator "scripts" advanced once per control tick (ti
 The measurements are taken in the vision thread (probe(), called by Perception after each frame) only while a
 step asks for them, so calibration costs nothing when it is not running. Nothing runs while the autopilot is on,
 and the car never drives during an automatic step (drive commands are zeroed, the autopilot cannot start).
+
+SMART CALIBRATION ([G], round 4): one automatic flow replaces the seven steps (they stay available as "manual
+steps"). The car stands on a straight tape, pointing along it; the user types the tape's width (and, if he wants,
+the lens height measured with a ruler, or lays the printed chessboard of tools/calib_target.py on the floor):
+  smart     finds the tape, moves the head to ~15 poses, measures the tape's two edges in each (car/tapecal.py),
+            and fits the WHOLE head chain by least squares (servo gains with their signs, straight-ahead pan,
+            pitch, roll, lens height, field of view); then automatic checks (pass / fail with what to fix), a
+            quality score, the servo lag, and the Auto view (car/viewpoint.py) as the new line view.
+  remount   "Recalibrate (camera remounted)": the camera is held by a pin, so taking it off and putting it back
+            changes only how it sits on the bracket. Five to seven head poses on a straight tape re-solve those
+            angles (pitch, roll, yaw on the bracket) and the lens height; the servo model is kept. Under 15 s.
+Why it works: the edges of a straight tape meet on the horizon (-> pitch), the tape's width in pixels grows with
+the distance below the horizon at a rate W cos(pitch) / H (-> lens height from the known width W), and the head's
+own motion (known servo angles) ties the views together (-> gains, roll, field of view).
 """
 import math
 import threading
@@ -28,13 +42,22 @@ import time
 import cv2
 import numpy as np
 
-from .camera_pose import CameraPose, camera_for_pose, lens_offset, servo_to_pose
+from .calib_watch import CalibWatch, geometry_trusted
+from .camera_pose import (HEAD_PRESETS, CameraPose, apply_head_preset, camera_at, camera_for_pose, lens_offset,
+                          servo_to_pose)
 from .geometry import calibrate_pitch
 from .perception import solve_pitch_fov
+from . import tapecal, viewpoint
 
 STEPS = ("height", "pitch_fov", "straight", "tilt_gain", "pan_gain", "lag", "verify")
 BIT = {s: 1 << i for i, s in enumerate(STEPS)}
-AUTO_STEPS = ("pitch_fov", "straight", "tilt_gain", "pan_gain", "lag", "verify")
+AUTO_STEPS = ("pitch_fov", "straight", "tilt_gain", "pan_gain", "lag", "verify", "smart", "remount")
+# [G] smart calibration: head poses as (pan, tilt) offsets in servo degrees around the pose that sees the tape
+SMART_POSES = ((0, 0), (0, 7), (0, -7), (0, 14), (0, -14), (0, 21), (0, -21), (10, 0), (-10, 0), (20, 0), (-20, 0),
+               (12, 10), (-12, 10), (12, -10), (-12, -10))
+REMOUNT_POSES = ((0, 0), (12, 0), (-12, 0), (0, 8), (0, -8), (8, 6), (-8, -6))
+BAND_MIN_ROWS = 30         # rows (of 240) of straight tape for a view to count
+MIN_QUALITY = 50           # a fit scoring less is not saved
 SETTLE_S = 0.45          # after the head stopped moving (plus the servo lag) before frames are measured
 TILT_STEP_DEG = 12.0
 PAN_STEP_DEG = 20.0
@@ -194,6 +217,12 @@ class Calibration:
         self._live_hist = []             # (t, offset_cm, heading) for the live spread
         self._frame_n = 0
         self._home = None                # head pose to return to after a cancelled step
+        # [G] smart calibration, self-check while driving, Auto view
+        self.watch = CalibWatch(self.cfg)
+        self.view = None                 # explanation of the last Auto view (dict)
+        self._want_board = False
+        self._last_band = None           # (ts, Band) for the overlay
+        self._watch_event = None         # text from the vision thread, raised as an event by tick()
 
     # ------------------------------------------------------------------ status
     def done(self):
@@ -212,7 +241,8 @@ class Calibration:
         live = self.live
         return {"open": self.open, "step": self.step, "phase": self.phase, "progress": round(self.progress, 2),
                 "error": self.error, "done": self.done(), "results": dict(self.results),
-                "live": live if self.open else {}}
+                "live": live if self.open else {},
+                "watch": self.watch.snapshot(), "quality": int(self.cfg["cam_calib_quality"]), "view": self.view}
 
     # ------------------------------------------------------------------ UI messages
     def handle(self, msg):
@@ -231,6 +261,17 @@ class Calibration:
                 return True                      # the calibration moves the head itself
         if t == "set" and msg.get("key") in ("cam_pan_reversed", "cam_tilt_reversed"):
             self.set_reversed(msg["key"], bool(msg.get("value")))
+            return True
+        if t == "set" and msg.get("key") == "head_hardware":       # [G] another head: its known dimensions
+            name = msg.get("value")
+            if name in HEAD_PRESETS and name != cfg["head_hardware"] and not self.running:
+                pre = apply_head_preset(cfg, name)
+                self.watch.reset()
+                core._event("saved", f"Head hardware '{name}': lever arms and sensor mount ({pre['sonic_mount']}) "
+                                     f"set. Now run the Smart calibration (Calibrate camera) on a straight tape.", "warn")
+            return True
+        if t == "cam_auto_view":                 # [G] console button "Auto view"
+            self.auto_view(move=True, announce=True)
             return True
         if t == "cam_set_center":
             # The console's help says "move the camera until it looks straight ahead, press Set current as centre":
@@ -401,7 +442,8 @@ class Calibration:
         core.drive = {"throttle": 0.0, "steer": 0.0, "nitro": False, "diff": False, "ts": 0.0}
         core.cam_vel = (0.0, 0.0, 0.0)
         script = {"pitch_fov": self._run_pitch_fov, "straight": self._run_straight, "tilt_gain": self._run_tilt_gain,
-                  "pan_gain": self._run_pan_gain, "lag": self._run_lag, "verify": self._run_verify}[step]
+                  "pan_gain": self._run_pan_gain, "lag": self._run_lag, "verify": self._run_verify,
+                  "smart": self._run_smart, "remount": self._run_remount}[step]
         self._gen = script(msg or {})
         return True
 
@@ -420,7 +462,13 @@ class Calibration:
     def tick(self, now):
         """Advance the running step by one control tick (cheap: the image work is done in the vision thread)."""
         self.now = now
+        if self._watch_event:                       # [G] self-check (vision thread) -> console event
+            text, self._watch_event = self._watch_event, None
+            self.core._event("calib", text, "warn")
         if not self.running:
+            note = self.watch.refine(now) if self.core.mode == "auto" else None
+            if note:
+                self.core._event("calib", note.capitalize() + ".")
             return
         core = self.core
         if core.mode == "auto" or core.estop or not core.link_ok:
@@ -735,6 +783,291 @@ class Calibration:
                     + ("- good." if good else "- redo the gains (or the strips step)."), "info" if good else "warn")
         self.progress = 1.0
 
+    # ================================================================== [G] smart calibration (round 4)
+    def _self_check(self, frame, res):
+        """Vision thread, every frame while no calibration runs: the tape-width watch (car/calib_watch.py)."""
+        text = self.watch.observe(frame, res)
+        self.perc.geometry_suspect = self.watch.suspect      # the width test is not trusted while it looks wrong
+        if text:
+            self._watch_event = text
+
+    def auto_view(self, move=False, announce=False, speed_mps=None):
+        """Compute the Auto view for the cruise speed, save it as the line view, optionally go there.
+        With a camera that was never calibrated on this car (or that the self-check flags) the view is only
+        computed and explained, not saved: it would be a guess that overwrites the user's hand-made line view."""
+        core = self.core
+        if not geometry_trusted(self.cfg, self.watch.suspect):
+            self.view = exp = viewpoint.best_view(self.cfg, viewpoint.cruise_speed_mps(self.cfg)
+                                                  if speed_mps is None else speed_mps)[2]
+            exp["text"] = ("Auto view NOT applied: the camera is not calibrated on this car (or the self-check says the "
+                           "calibration looks wrong). Run 'Calibrate camera' first. With the current settings it would "
+                           "be: " + exp["text"][len("Auto view: "):])
+            exp["applied"] = False
+            if announce:
+                core._event("saved", exp["text"], "warn")
+            return exp
+        self.view = exp = viewpoint.apply_auto_view(self.cfg, speed_mps)
+        exp["applied"] = True
+        if move and core.mode != "auto":
+            core.pan_t, core.tilt_t = float(self.cfg["line_pan"]), float(self.cfg["line_tilt"])
+            core._clamp_cam()
+        if announce:
+            core._event("saved", exp["text"], "info" if not exp["limits"] else "warn")
+        return exp
+
+    def _wait_job(self, fn):
+        """Run fn() in a worker thread (a least-squares fit takes 0.1-2 s: never in the 50 Hz loop); yields until
+        it is done and returns its result."""
+        box = {}
+
+        def work():
+            try:
+                box["out"] = fn()
+            except Exception as e:           # reported by the script
+                box["err"] = e
+
+        th = threading.Thread(target=work, daemon=True, name="calib-solve")
+        th.start()
+        while th.is_alive():
+            yield
+        if "err" in box:
+            raise CalibrationError(f"the fit failed ({box['err']!r})")
+        return box["out"]
+
+    def _band_here(self, n=3, timeout=1.5):
+        """Median band (and board) seen from the current, settled pose: (Band or None, board or None, size)."""
+        got = yield from self._collect("band", n, timeout=timeout)
+        bands = [g["band"] for g in got if g["band"] is not None and g["band"].n >= BAND_MIN_ROWS
+                 and g["band"].frac >= 0.5]
+        band = tapecal.median_band(bands) if len(bands) >= max(1, len(got) // 2) and bands else None
+        board = next((g["board"] for g in got if g.get("board") is not None), None)
+        size = got[-1]["size"] if got else self.perc.frame_size
+        return band, board, size
+
+    def _find_tape(self):
+        """Move the head until a straight tape is well in view; returns (pan, tilt). Tries the current pose, the
+        line view, then tilts across the servo range."""
+        core, cfg = self.core, self.cfg
+        tlo, thi = self._limits("tilt")
+        cands = [(core.pan_t, core.tilt_t), (float(cfg["line_pan"]), float(cfg["line_tilt"]))]
+        cands += [(float(cfg["cam_center_pan"]), t) for t in np.arange(tlo + 5.0, thi - 4.9, 10.0)]
+        best = None
+        for k, (p, t) in enumerate(cands):
+            self.phase = "looking for the tape" + ("" if k == 0 else f" (try {k + 1})")
+            yield from self._move(p, t)
+            band, _, size = yield from self._band_here(2, timeout=1.0)
+            if band is None:
+                continue
+            span = (band.v1 - band.v0) / float(size[1])
+            if span >= 0.35:
+                return core.pan_t, core.tilt_t
+            if best is None or span > best[0]:
+                best = (span, core.pan_t, core.tilt_t)
+        if best is None:
+            raise CalibrationError("I cannot see a straight tape. Put the car on a straight piece of tape (60 cm or "
+                                   "more), pointing along it, tape under the camera; check the light (no big "
+                                   "reflection on the tape) and try again")
+        return best[1], best[2]
+
+    def _take_views(self, p0, t0, offsets, lo_prog=0.1, hi_prog=0.75):
+        core = self.core
+        plo, phi = self._limits("pan")
+        tlo, thi = self._limits("tilt")
+        poses = []
+        for dp, dt in offsets:
+            pose = (float(np.clip(p0 + dp, plo, phi)), float(np.clip(t0 + dt, tlo, thi)))
+            if pose not in poses:
+                poses.append(pose)
+        views, rows = [], []
+        for k, (p, t) in enumerate(poses):
+            self.phase = f"view {k + 1} of {len(poses)} (pan {p:.0f}, tilt {t:.0f})"
+            self.progress = lo_prog + (hi_prog - lo_prog) * k / len(poses)
+            yield from self._move(p, t)
+            band, board, size = yield from self._band_here(3)
+            if band is not None or board is not None:
+                views.append(tapecal.View(core.pan, core.tilt, band, board, size))
+            rows.append({"pan": round(p, 1), "tilt": round(t, 1), "tape": band is not None, "board": board is not None})
+        self.phase = "back to the start"
+        yield from self._move(p0, t0, extra=-SETTLE_S)
+        return views, rows
+
+    @staticmethod
+    def _check(name, ok, text, fix=""):
+        return {"name": name, "ok": bool(ok), "text": text, "fix": "" if ok else fix}
+
+    def _solution_checks(self, sol, tape_cm, ruler_cm, full):
+        """Automatic pass / fail checks of a fit, each with what to do when it fails. Returns (checks, hard_ok)."""
+        P, ck = sol.params, []
+        ws = [w for w in sol.widths_cm if w is not None]
+        ck.append(self._check("fit", sol.ok and sol.rms_px <= 1.5, f"edges fit within {sol.rms_px:.2f} px",
+                              "the tape is not straight or not flat, or the car moved: use a straight, flat piece "
+                              "of tape and do not touch the car"))
+        dev = max((abs(w - tape_cm) for w in ws), default=tape_cm)
+        ck.append(self._check("width", dev <= 0.08 * tape_cm, f"tape width {min(ws, default=0):.2f}-{max(ws, default=0):.2f} cm "
+                              f"in {len(ws)} views (real: {tape_cm:g} cm)",
+                              "check the tape width you typed; the tape must be the same width all along"))
+        ck.append(self._check("roll", abs(P["cam_roll_deg"]) <= 8.0, f"camera roll {P['cam_roll_deg']:+.1f} deg",
+                              "the camera sits crooked on its bracket: push it straight on its pin and run again"))
+        ck.append(self._check("height", 3.0 <= P["cam_height_cm"] <= 40.0, f"lens height {P['cam_height_cm']:.1f} cm",
+                              "implausible lens height: check the tape width"))
+        hard = all(c["ok"] for c in ck)
+        if full:
+            gp, gt = P["cam_pan_gain"], P["cam_tilt_gain"]
+            ck.append(self._check("gains", 0.6 <= abs(gp) <= 1.5 and 0.6 <= abs(gt) <= 1.5,
+                                  f"servo gains: pan {gp:+.2f}, tilt {gt:+.2f} deg per degree",
+                                  "a servo does not turn as commanded: check that the head moves freely and the "
+                                  "servo horns are tight"))
+            ck.append(self._check("fov", 30.0 <= P["cam_hfov_deg"] <= 115.0,
+                                  f"field of view {P['cam_hfov_deg']:.1f} deg (+-{sol.sigma.get('cam_hfov_deg', 0):.1f})",
+                                  "implausible field of view: add the ruler height or the printed target"))
+            hard = hard and ck[-1]["ok"] and ck[-2]["ok"]
+            ck.append(self._check("arms", True, f"lever arms: tilt axis {P['cam_pan_arm_cm']:+.1f} cm ahead of the pan "
+                                  f"axis, lens {P['cam_lens_arm_cm']:.1f} cm ahead of / {P['cam_lens_up_cm']:+.1f} cm "
+                                  f"above the tilt axis"))
+        if ruler_cm:
+            d = P["cam_height_cm"] - ruler_cm
+            ck.append(self._check("ruler", abs(d) <= 1.0, f"lens height by ruler {ruler_cm:.1f} cm, by the tape "
+                                  f"{P['cam_height_cm']:.1f} cm", "they disagree: measure the tape width and the "
+                                  "lens height again (floor to the middle of the lens)"))
+        x0 = sol.scene.get("x0", 0.0) * 100.0
+        ck.append(self._check("placement", abs(x0) <= 6.0, f"tape centre {abs(x0):.1f} cm "
+                              f"{'right' if x0 > 0 else 'left'} of the lens",
+                              "put the tape under the middle of the car (not required, only better)"))
+        return ck, hard
+
+    def _smart_inputs(self, msg):
+        cfg = self.cfg
+        tape = _num(msg, "tape_cm", float(cfg["tape_width_cm"]))
+        if not 1.0 <= tape <= 15.0:
+            raise CalibrationError("tape width: enter 1-15 cm (measure it with a ruler)")
+        ruler = _num(msg, "height_cm", 0.0)
+        if ruler and not 3.0 <= ruler <= 40.0:
+            raise CalibrationError("lens height: enter 3-40 cm, or leave it empty")
+        self._want_board = bool(msg.get("board"))
+        return tape, (ruler or None), _num(msg, "square_mm", tapecal.BOARD_SQUARE_MM)
+
+    def _run_smart(self, msg):
+        """The whole calibration in one go (see the module docstring)."""
+        core, cfg = self.core, self.cfg
+        tape, ruler, square = self._smart_inputs(msg)
+        self.results.pop("smart", None)
+        p0, t0 = yield from self._find_tape()
+        t0 = float(round(t0))                               # cam_calib_tilt is a whole number of degrees
+        views, rows = yield from self._take_views(p0, t0, SMART_POSES)
+        self._want_board = False
+        with_band = [v for v in views if v.band is not None]
+        if len(with_band) < 6 or len({round(v.tilt) for v in with_band}) < 3 or len({round(v.pan) for v in with_band}) < 3:
+            raise CalibrationError(f"the tape was seen in only {len(with_band)} of {len(rows)} head poses: it must be "
+                                   "straight for at least 60 cm in front of the car and lie under the camera")
+        self.phase, self.progress = "solving the head geometry", 0.78
+        base = tapecal.chain_params(cfg)
+        base.update(cam_calib_pan=p0, cam_calib_tilt=t0, cam_roll_deg=0.0, cam_mount_yaw_deg=0.0)
+        if ruler:
+            base["cam_height_cm"] = ruler
+
+        def solve():
+            # The fit finds the servo directions by itself (the gain priors are soft); it is started from each of
+            # the four sign combinations and two pitches only as a guard against a poor start.
+            best = None
+            for sp, st, pitch in ((-1.0, 1.0, 25.0), (1.0, -1.0, 25.0), (-1.0, -1.0, 45.0), (1.0, 1.0, 45.0)):
+                start = dict(base, cam_pan_gain=sp, cam_tilt_gain=st, cam_pitch_deg=pitch)
+                sol = tapecal.solve_chain(views, start, tape, tapecal.FULL_FREE, tapecal.full_priors(start, ruler),
+                                          square_mm=square)
+                if best is None or sol.rms_px < best.rms_px - 1e-3:
+                    best = sol
+            return best
+
+        sol = yield from self._wait_job(solve)
+        checks, hard = self._solution_checks(sol, tape, ruler, True)
+        quality = tapecal.quality_score(sol, tape, n_wanted=10)
+        P = sol.params
+        report = {"kind": "smart", "ok": bool(hard and quality >= MIN_QUALITY), "quality": quality, "checks": checks,
+                  "views": rows, "n_views": len(with_band), "rms_px": round(sol.rms_px, 2), "tape_cm": tape,
+                  "board": any(v.board is not None for v in views),
+                  "values": {k: round(float(P[k]), 3) for k in tapecal.FULL_FREE},
+                  "sigma": {k: round(float(v), 3) for k, v in sol.sigma.items() if k in tapecal.FULL_FREE},
+                  "before": {k: round(float(cfg[k]), 3) for k in tapecal.FULL_FREE}}
+        self.results["smart"] = report
+        if not report["ok"]:
+            bad = next((c for c in checks if not c["ok"] and c["fix"]), None)
+            raise CalibrationError("not saved (quality %d): %s" % (quality, bad["fix"] if bad else "poor fit, run again"))
+        cfg.set("tape_width_cm", tape)
+        for k in tapecal.FULL_FREE:
+            cfg.set(k, P[k])
+        cfg.set("cam_calib_tilt", t0)
+        cfg.set("cam_mount_yaw_deg", 0.0)
+        cfg.set("cam_calibrated", True)
+        cfg.set("cam_calib_quality", quality)
+        cfg.set("cam_calib_done", (self.done() & BIT["lag"]) | (127 & ~BIT["lag"]))
+        self.watch.reset()
+        core._event("saved", f"Camera calibrated (quality {quality}/100): pitch {P['cam_pitch_deg']:.1f} deg at tilt "
+                             f"{t0:.0f}, lens {P['cam_height_cm']:.1f} cm high, field of view {P['cam_hfov_deg']:.0f} deg, "
+                             f"roll {P['cam_roll_deg']:+.1f} deg, gains pan {P['cam_pan_gain']:+.2f} / tilt "
+                             f"{P['cam_tilt_gain']:+.2f}.")
+        if msg.get("lag", True):                            # servo lag: nice to have, never fails the calibration
+            self.progress = 0.85
+            try:
+                yield from self._run_lag({})
+                report["lag_ms"] = round(float(cfg["cam_servo_lag_s"]) * 1000)
+            except CalibrationError as e:
+                report["lag_note"] = f"servo lag not measured ({e}): default kept"
+        yield from self._finish_view(report, tape)
+
+    def _run_remount(self, msg):
+        """Recalibrate after the camera was taken off and put back: only how it sits on the bracket."""
+        core, cfg = self.core, self.cfg
+        tape, ruler, _ = self._smart_inputs(msg)
+        self._want_board = False
+        self.results.pop("remount", None)
+        if not cfg["cam_calibrated"] or int(cfg["cam_calib_quality"]) <= 0:
+            raise CalibrationError("run the full smart calibration once first (the servo model is not known yet)")
+        p0, t0 = yield from self._find_tape()
+        views, rows = yield from self._take_views(p0, t0, REMOUNT_POSES, 0.1, 0.8)
+        with_band = [v for v in views if v.band is not None]
+        if len(with_band) < 4:
+            raise CalibrationError(f"the tape was seen in only {len(with_band)} of {len(rows)} head poses: put the car "
+                                   "on a straight piece of tape, pointing along it")
+        self.phase, self.progress = "solving the camera mount", 0.82
+        base = tapecal.chain_params(cfg)
+        pri = {"cam_height_cm": (ruler, 0.4)} if ruler else {"cam_height_cm": (base["cam_height_cm"], 3.0)}
+        sol = yield from self._wait_job(lambda: tapecal.solve_chain(views, base, tape, tapecal.REMOUNT_FREE, pri))
+        checks, hard = self._solution_checks(sol, tape, ruler, False)
+        quality = tapecal.quality_score(sol, tape, n_wanted=5)
+        P = sol.params
+        report = {"kind": "remount", "ok": bool(hard and quality >= MIN_QUALITY), "quality": quality, "checks": checks,
+                  "views": rows, "n_views": len(with_band), "rms_px": round(sol.rms_px, 2), "tape_cm": tape,
+                  "values": {k: round(float(P[k]), 3) for k in tapecal.REMOUNT_FREE},
+                  "before": {k: round(float(cfg[k]), 3) for k in tapecal.REMOUNT_FREE}}
+        report["change"] = {k: round(report["values"][k] - report["before"][k], 2) for k in tapecal.REMOUNT_FREE}
+        self.results["remount"] = report
+        if not report["ok"]:
+            bad = next((c for c in checks if not c["ok"] and c["fix"]), None)
+            raise CalibrationError("not saved (quality %d): %s" % (quality, bad["fix"] if bad else "poor fit, run again"))
+        cfg.set("tape_width_cm", tape)
+        for k in tapecal.REMOUNT_FREE:
+            cfg.set(k, P[k])
+        cfg.set("cam_calib_quality", quality)
+        self.watch.reset()
+        ch = report["change"]
+        core._event("saved", f"Camera mount recalibrated (quality {quality}/100): pitch {ch['cam_pitch_deg']:+.1f} deg, "
+                             f"roll {ch['cam_roll_deg']:+.1f} deg, yaw {ch['cam_mount_yaw_deg']:+.1f} deg, lens height "
+                             f"{ch['cam_height_cm']:+.1f} cm. The servo model was kept.")
+        yield from self._finish_view(report, tape)
+
+    def _finish_view(self, report, tape):
+        """After a successful fit: go to the (auto) line view and measure the tape once more as a final proof."""
+        core, cfg = self.core, self.cfg
+        self.phase, self.progress = "final check from the line view", 0.95
+        if cfg["auto_view"]:
+            report["view"] = self.auto_view()
+        yield from self._move(float(cfg["line_pan"]), float(cfg["line_tilt"]))
+        band, _, size = yield from self._band_here(3)
+        if band is not None:
+            w = tapecal.band_width_m(camera_at(cfg, core.pan, core.tilt, *size), band)
+            report["final_width_cm"] = None if w is None else round(w * 100.0, 2)
+        self._home = (core.pan_t, core.tilt_t)              # stay in the line view
+        self.progress = 1.0
+
     # ------------------------------------------------------------------ vision thread
     def probe(self, frame, res):
         """Called by Perception after each frame (vision thread). Does work only when asked."""
@@ -742,11 +1075,17 @@ class Calibration:
             req = self._req
         self._frame_n += 1
         if req is None and not self.open:
+            self._self_check(frame, res)            # [G] tape-width watch (cheap, a few times per second)
             return
         kind = req[0] if req is not None and res.ts >= req[1] else None
         sample = None
         if kind == "strips":
             sample = {"ts": res.ts, "strips": find_strips(frame), "size": (frame.shape[1], frame.shape[0])}
+        elif kind == "band":                        # [G] the tape's two edges (+ the printed board when asked)
+            band = tapecal.measure_band(frame)
+            board = tapecal.find_board(frame) if self._want_board else None
+            sample = {"ts": res.ts, "band": band, "board": board, "size": (frame.shape[1], frame.shape[0])}
+            self._last_band = (res.ts, band)
         elif kind == "tape":
             sample = self._tape_sample(frame, res)
         elif kind == "shift":
@@ -835,6 +1174,12 @@ class Calibration:
             if st.get("z_cm") is not None:
                 cv2.putText(img, f"strip {st['z_cm']:.1f} cm", (int(u0), int(v0) - 5), cv2.FONT_HERSHEY_SIMPLEX,
                             0.45, (60, 230, 90), 1, cv2.LINE_AA)
+        lb = self._last_band
+        if lb is not None and lb[1] is not None and res is not None and abs(res.ts - lb[0]) < 1.0:
+            b = lb[1]
+            for (a, k), col in ((b.left, (255, 120, 40)), (b.right, (40, 120, 255))):
+                cv2.line(img, (int((a + k * b.v0) * s), int(b.v0 * s)), (int((a + k * b.v1) * s), int(b.v1 * s)),
+                         col, 2, cv2.LINE_AA)
         if self.step:
             cv2.putText(img, f"CALIBRATING: {self.step} - {self.phase}", (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                         (0, 180, 255), 2, cv2.LINE_AA)
@@ -847,4 +1192,5 @@ def _num(msg, key, default=0.0):
         return default
 
 
-__all__ = ["Calibration", "find_strips", "tape_line", "pitch_from_strip", "STEPS", "BIT"]
+__all__ = ["Calibration", "find_strips", "tape_line", "pitch_from_strip", "STEPS", "BIT", "SMART_POSES",
+           "REMOUNT_POSES"]

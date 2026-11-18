@@ -14,6 +14,28 @@ Additions (late November 2026):
     up to gap_max_m) are jumped when another piece of tape lies straight ahead, and the result says whether the
     line really ends inside the view (end_in_view) or just leaves the picture.
 
+Round 4 ([P], 18 Nov 2026, after the first runs of the real car: silver wrinkled duct tape, 9 cm camera, glossy
+grey-green floor, window reflections, motion blur, a calibration wrong by 2-3x):
+  * the floor limit is no longer "the geometric horizon": Perception gives the detector an estimated limit line
+    (car/floor_model.py) and everything above it is ignored; a blob that hugs that line is suspect;
+  * new cues per candidate: `step` (is it really brighter than what surrounds it? a slice cut out of a wide soft
+    glow is not), `flat` (flat-top brightness profile = an object with a border; a reflection is a soft bump),
+    `burnt` (really saturated pixels; the silver tape is bright and colourless but not burnt, so the old glare
+    penalty no longer hits it when its profile is flat), `low` (how far down the floor part of the picture it
+    reaches) and `ground_motion` (car/ground_motion.py: does it move like the floor when the car moves?);
+  * the edge sharpness is judged against the blur of the whole frame (`meas.blur`, motion blur at speed);
+  * "a line that starts at the top of the picture" (not connected to the car's end of the floor) is only a
+    hypothesis: it is reported in `meas.alternatives`, not followed, unless it continues the line of the last frames;
+  * `meas.alternatives` (other plausible lines, car frame) and `meas.evidence` (why the chosen one was accepted)
+    for the tracking layer; the metric width is evidence, not a veto (perception.py).
+
+Round 4 ([P2], 18 Nov 2026), retuned for the CORRECT geometry (the smart calibration: 34 deg down, not 23): with it
+the curved tape was lost as "a line that starts at the top" (perspective -1) and slivers of the tape as "a 1 cm band":
+  * the perspective cue is one-sided (_perspective): thinner far away = floor-like, by however much;
+  * the width is measured ACROSS the traced tape on the floor, on the bright band, not on rows of the selected
+    pixels (_cross_width); a band that runs out of the picture is only a lower bound (`width_partial`);
+  * sharp vertices of the same tape (a 120 deg zigzag) are traced through instead of ending there (_vertex_exit).
+
 Why a new detector? Measured on real videos of the track:
   * the tape is not white but grey-beige (brightness ~150-170 / 255),
   * the floor is dark (60-110) but glossy: reflections of windows, chairs and table legs are
@@ -69,13 +91,21 @@ class TapeConfig:
     trace: bool = True                # follow the tape step by step on the floor (corners, gaps)
     gap_max_m: float = 0.20           # longest hole in the tape that is jumped
     gap_min_score: float = -1.6       # a piece after a hole needs at least this score (it is short, far: low score)
-    step_m: float = 0.03
-    radius_m: float = 0.045
+    # [P2] the walk's step and search radius, in TAPE WIDTHS (they were 3 / 4.5 cm for a 5 cm tape; the team's tape
+    # is 3 cm): every length of the trace derives from tape_width_m (see TapeDetector._unit)
+    step_w: float = 0.6
+    radius_w: float = 0.9
     path_max_m: float = 1.4
     # --- learning ------------------------------------------------------------------------------
     model: object = None              # TapeClassifier (car/tape_model.py) or None = hand-made score only
     model_weight: float = 0.7         # 0 = hand-made score, 1 = learned score only
     colour_memory: bool = True        # remember the tape colour while driving
+    # --- round 4 [P]: real floor ----------------------------------------------------------------
+    top_start_frac: float = 0.3       # a blob living in the upper 30 % of the floor rows "starts at the top"
+    top_start_policy: bool = True     # ... and is only a hypothesis (alternatives) unless it continues the line
+    top_margin: float = 1.2           # a band hanging from the top edge needs min_score + this to be followed
+    alt_margin: float = 1.2           # other candidates within this of min_score are reported as alternatives
+    motion_veto: float = 0.25         # ground_motion below this (measured, car moving) = not on the floor
 
 
 @dataclass
@@ -90,6 +120,7 @@ class Candidate:
 class TapeDetector:
     MAX_JUMPS = 3           # holes jumped along one line
     MAX_JUMP_Z = 1.2        # m: farther away a "piece after a hole" is too few pixels to trust
+    MAX_VERTICES = 2        # [P2] sharp vertices (zigzag) followed along one line
 
     def __init__(self, camera: CameraModel, cfg: Optional[TapeConfig] = None):
         self.camera = camera
@@ -97,15 +128,22 @@ class TapeDetector:
         self.prev_mask = None
         self.h_est = []            # horizon estimates from confident detections
         self.last_cands: List[Candidate] = []
+        # round 4 [P], set by Perception before each frame (None = old behaviour: geometric horizon)
+        self.floor_limit = None    # (row at the middle column, slope rows/column, confidence), processing pixels
+        self.motion_scorer = None  # callable(cands, mask, cam, top): adds feats["ground_motion"] (ground_motion.py)
+        self.blur = 0.0            # 0 sharp .. 1 very blurred, smoothed over frames
         from .tape_model import TapeColourMemory
         self.colour = TapeColourMemory()
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
     def _floor_level(L, top, blocks_x=8, blocks_y=6, pct=25):
-        H, W = L.shape
+        full_shape = L.shape
         y0 = top
-        ys = np.linspace(y0, H, blocks_y + 1).astype(int)
+        step = 3 if full_shape[0] - y0 >= 6 * blocks_y else 1
+        L = L[y0::step, ::3]              # every 3rd pixel is plenty for a percentile (and 9x faster on the Pi)
+        H, W = L.shape
+        ys = np.linspace(0, H, blocks_y + 1).astype(int)
         xs = np.linspace(0, W, blocks_x + 1).astype(int)
         grid = np.zeros((blocks_y, blocks_x), np.float32)
         for i in range(blocks_y):
@@ -113,6 +151,7 @@ class TapeDetector:
                 # each block also looks at its neighbours (window 3x wider) for stability
                 xa, xb = xs[max(j - 1, 0)], xs[min(j + 2, blocks_x)]
                 grid[i, j] = np.percentile(L[ys[i]:ys[i + 1], xa:xb], pct)
+        H, W = full_shape
         bg = np.zeros((H, W), np.float32)
         bg[y0:] = cv2.resize(grid, (W, H - y0), interpolation=cv2.INTER_LINEAR)
         return bg
@@ -216,7 +255,7 @@ class TapeDetector:
         H, W = img.shape[:2]
         self.cam = self.camera.for_size(W, H)
         if c.white_balance:
-            img = gray_world(img)
+            img = self._gray_world(img)
         L = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)          # brightness (faster than Lab)
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
         glare = glare_map(img, hsv)
@@ -226,6 +265,12 @@ class TapeDetector:
         if c.horizon is None and len(self.h_est) >= 5:
             hv = float(np.median(self.h_est[-30:]))
         top = int(np.clip(hv + c.horizon_margin * H, 0, H - 10))
+        # [P] the estimated floor limit (a line, possibly slanted) replaces the geometric horizon when given
+        limit_rows, limit_conf = None, 0.0
+        if self.floor_limit is not None:
+            v_mid, slope, limit_conf = self.floor_limit
+            limit_rows = v_mid + slope * (np.arange(W) - W / 2.0) + 0.01 * H
+            top = int(np.clip(limit_rows.min(), 0, H - 10))
 
         # local FLOOR brightness = 25th percentile in blocks (the floor is the darker part:
         # the tape and the reflections can cover up to 3/4 of a block without biasing it)
@@ -233,6 +278,8 @@ class TapeDetector:
         loc = L.astype(np.int16) - bg.astype(np.int16)
         cand = (loc > c.contrast_min) & (hsv[..., 1] < c.s_max)
         cand[:top] = False
+        if limit_rows is not None and limit_rows.max() > top + 1:
+            cand &= np.arange(H, dtype=np.float32)[:, None] >= limit_rows[None, :].astype(np.float32)
 
         Lf = L.astype(np.float32)
         g = np.hypot(cv2.Sobel(Lf, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(Lf, cv2.CV_32F, 0, 1, ksize=3)) / 8
@@ -243,6 +290,8 @@ class TapeDetector:
         cand = cv2.morphologyEx(cand.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
         g_peak = cv2.dilate(g, np.ones((5, 5), np.uint8))       # strongest edge nearby
+        self._measure_blur(L, g_peak, top)
+        V = hsv[..., 2]
         floorlike = ((np.abs(loc) < 18) & (hsv[..., 1] < 70)).astype(np.uint8)
         n, labels, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
         min_area = c.min_area_frac * W * H
@@ -275,7 +324,7 @@ class TapeDetector:
             if traced is not None and traced.sum() >= min_area:
                 ys_t, xs_t = np.nonzero(traced)
                 comp_ids.append(("split", j, (0, 0), traced))
-        cands = []
+        cands, parent_of = [], {}
         for cid in comp_ids:
             if isinstance(cid, tuple):
                 _, parent, (x, y), piece = cid
@@ -283,6 +332,7 @@ class TapeDetector:
                 ys, xs = ys + y, xs + x
                 j = next_label
                 next_label += 1
+                parent_of[j] = parent
                 full = np.zeros((H, W), bool)
                 full[ys, xs] = True
                 self._pieces[j] = full
@@ -305,7 +355,7 @@ class TapeDetector:
             border &= (rows_abs >= top + 2) & (rows_abs < H - 2) & (cols_abs >= 2) & (cols_abs < W - 2)
             if border.sum() < 10:
                 continue
-            sharp = float(np.percentile(g_peak[y0:y1, x0:x1][border], 50)) / max(contrast, 1)
+            sharp = float(np.median(g_peak[y0:y1, x0:x1][border])) / max(contrast, 1)
             # surroundings: tape lies ON the floor, so a ring around it looks like floor
             ring = (cv2.dilate(mm, np.ones((15, 15), np.uint8)) > 0) & (mm == 0) & (rows_abs >= top)
             surround = float(floorlike[y0:y1, x0:x1][ring].mean()) if ring.any() else 0.0
@@ -319,11 +369,10 @@ class TapeDetector:
                 lo, hi = np.argmax(rows), np.argmin(rows)        # nearest bin, farthest bin
                 expect = (rows[lo] - hv) / max(rows[hi] - hv, 1.0)
                 near_half = rows >= np.median(rows)
-                if expect > 1.4 and near_half.any() and (~near_half).any():   # (both halves non-empty: no NaN)
+                if expect > 1.15 and near_half.any() and (~near_half).any():  # (both halves non-empty: no NaN)
                     r = (np.median(thick[near_half]) /
                          max(np.median(thick[~near_half]), 1.0))
-                    rexp = math.sqrt(expect)    # halves: compare centres of the two halves
-                    persp = float(np.clip(1 - abs(math.log(max(r, 0.2)) - math.log(rexp)) / math.log(rexp), -1, 1))
+                    persp = self._perspective(r, math.sqrt(expect))    # halves: compare centres of the two halves
             thick_med = float(np.median(thick)) if len(thick) else 1.0
             elong = length / max(thick_med, 1.0)
             # 3. glare, 4. anchoring, 5. tracking
@@ -334,29 +383,64 @@ class TapeDetector:
                 track = float(self.prev_mask[ys, xs].mean())
             vertical = abs(ax[0]) < 0.1   # exactly vertical streak in the image
             extra = self._colour_texture_width(img, hsv, L, mm, ring, (x0, y0, x1, y1), contrast, rows, thick, cent)
-            hand = (1.6 * np.clip((sharp - 0.15) / 0.15, -1, 1)
+            # [P] round 4 cues (see the module docstring)
+            cnts, _ = cv2.findContours(mm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            flat = self._flatness(loc[y0:y1, x0:x1], mm, cnts)
+            burnt = float(np.count_nonzero(V[ys, xs] >= 250)) / ys.size
+            step = extra["step"]
+            low = float((ys.max() - top) / max(H - 1 - top, 1))
+            on_limit = 0.0
+            if limit_rows is not None and limit_conf >= 0.5:
+                on_limit = float(np.mean(ys < limit_rows[xs] + 0.06 * H))
+            soft = 1.0 if flat is None else float(np.clip((0.9 - flat) / 0.25, 0.0, 1.0))
+            # Motion blur softens the tape's border and its flat profile exactly like a reflection's. Only a
+            # candidate that CONTINUES the tape of the last frames gets the benefit of the doubt, in proportion
+            # to the blur of the frame; a new soft band in a blurred frame stays what it looks like.
+            relax = min(1.0, 1.5 * self.blur) if track >= 0.3 else 0.0
+            sharp_eff = sharp * (1.0 + relax)
+            # burnt-out pixels: the silver tape burns out too (seen on the real runs), but keeps a crisp border;
+            # a burnt reflection sits in a soft glow
+            crisp = float(np.clip((0.25 - sharp_eff) / 0.1, 0.3, 1.0))
+            hand = (1.6 * np.clip((sharp_eff - 0.15) / 0.15, -1, 1)
                      + 1.2 * np.clip((surround - 0.45) / 0.25, -1, 1)
                      - 2.5 * (side > 0.3)
                      + 1.0 * persp
                      + 1.0 * np.clip((anchor - 0.5) / 0.4, -1, 1)
                      + 0.5 * np.clip((elong - 2) / 4, -1, 1)
                      + 1.0 * np.clip((length / H - 0.2) / 0.2, -1, 1)     # the tape is LONG
-                     - 2.0 * glare_frac
+                     - 2.0 * max(burnt * crisp * (1.0 - relax), glare_frac * max(soft, 0.25))   # (silver tape)
                      + 0.4 * track
-                     - (0.4 if vertical and anchor < 0.8 else 0.0))
+                     - (0.4 if vertical and anchor < 0.8 else 0.0)
+                     - 2.0 * float(np.clip((0.3 - step) / 0.2, 0, 1))   # not really brighter than what is around
+                     - (0.0 if flat is None else 1.5 * (1.0 - relax) * float(np.clip((0.8 - flat) / 0.2, 0, 1)))
+                     - (2.0 if on_limit > 0.5 else 0.0))          # lives on the floor/wall boundary
             feats = dict(sharp=round(sharp, 3), persp=round(persp, 2), anchor=round(anchor, 2),
                          elong=round(elong, 1), glare=round(glare_frac, 2), track=round(track, 2),
                          contrast=round(contrast, 1), surround=round(surround, 2),
                          length=round(length / H, 2))
             feats.update(extra, side=round(side, 2), vertical=float(vertical),
-                         log_elong=round(math.log(max(elong, 1.0)), 3))
+                         log_elong=round(math.log(max(elong, 1.0)), 3),
+                         flat=None if flat is None else round(flat, 2), burnt=round(burnt, 2), low=round(low, 2),
+                         on_limit=round(on_limit, 2), top_row=int(ys.min()))
             score = self._learned_score(hand, feats)
             if not math.isfinite(score):
                 continue          # a degenerate blob (e.g. one row): never let a NaN reach the pilot
-            cnts, _ = cv2.findContours(mm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x0, y0))
-            cands.append(Candidate(j, float(score), feats, max(cnts, key=cv2.contourArea) if cnts else None,
+            cands.append(Candidate(j, float(score), feats,
+                                   max(cnts, key=cv2.contourArea) + np.array([[[x0, y0]]], np.int32) if cnts else None,
                                    (ys, xs)))
+        self._inherit_perspective(cands, parent_of)
         cands.sort(key=lambda k_: -k_.score)
+        # [P] does each of the best candidates move like the floor? (needs the car's motion: ground_motion.py)
+        if self.motion_scorer is not None and cands:
+            try:
+                self.motion_scorer(cands, cand, self.cam, top)
+            except Exception as e:      # an extra cue must never stop the detection
+                print("ground motion error:", repr(e))
+            for k_ in cands[:3]:
+                gm = k_.feats.get("ground_motion")
+                if gm is not None and k_.feats.get("gm_trusted"):     # (only with a MEASURED car speed)
+                    k_.score += -2.5 if gm < c.motion_veto else 0.4 if gm >= 0.8 else 0.0
+            cands.sort(key=lambda k_: -k_.score)
         self.last_cands = cands
 
         meas = LineMeasurement(False)
@@ -364,11 +448,34 @@ class TapeDetector:
         meas.loc, meas.img = loc, img          # (integration) kept for the live views
         meas.candidates = cands
         meas.scale = 1 / s
-        if not cands or cands[0].score < c.min_score:
+        meas.blur = self.blur
+        meas.alternatives, meas.evidence, meas.hypothesis = [], {}, None
+        # [P] "a line that starts at the top of the picture is usually a wall or a reflection - not always": a
+        # candidate that lives in the upper part of the floor rows, not connected to the car's end of the floor, is
+        # only a hypothesis (reported in the alternatives), unless it continues the tape of the last frames.
+        best, hypo = None, []
+        for k_ in cands:
+            if k_.score < c.min_score:
+                break
+            f_ = k_.feats
+            if c.top_start_policy and f_["track"] < 0.3:
+                # lives in the top of the floor rows; or comes down from the top edge without reaching the car's
+                # end of the picture and is not an outstanding candidate (thin streaks under windows do that)
+                hangs = f_["top_row"] <= top + 0.03 * H and f_["low"] < 0.8 and k_.score < c.min_score + c.top_margin
+                if f_["low"] < c.top_start_frac or hangs:
+                    f_["top_start"] = 1.0
+                    hypo.append(k_)
+                    continue
+            best = k_
+            break
+        if best is None:
             self.prev_mask = None
             self._quality(meas, loc, hsv, edges, glare, top, None, cands, None)
+            meas.alternatives = self._alternatives(None, cands, set(), (H, W), hypo)
+            if hypo:
+                meas.hypothesis = "a line that starts at the top of the picture, not connected to the car: " \
+                                  "hypothesis only"
             return meas
-        best = cands[0]
         self._remember_colour(best, cands, (H, W))
         tape = (labels == best.label) if best.label < n else self._pieces[best.label]
         # tracking memory: slightly dilated mask of the tape
@@ -473,7 +580,10 @@ class TapeDetector:
 
         # trace the tape on the floor: corners, gaps, real end or just leaving the picture
         meas.gaps_m, meas.end_in_view, meas.path_m = [], None, None
+        meas.width_m, meas.width_partial, meas.width_core, meas.width_view_deg = None, False, None, None
         if c.trace and meas.found:
+            # [P2] (is the floor beyond the end of the tape visible?): brightness, floor and tape levels
+            self._bright = (L, float(np.median(bg[best.pix])), float(np.median(L[best.pix])))
             traced = self._trace_path(best, cands, W, H, top)
             if traced is not None:
                 path, meas.gaps_m, meas.end_in_view = traced
@@ -482,6 +592,24 @@ class TapeDetector:
                 uv = self.cam.ground_to_pixel(path[:, 0], path[:, 1])
                 meas.points_px = [(float(u) / s, float(v) / s) for u, v in uv]
                 meas.visible_until_m = float(path[:, 1].max())
+                meas.width_m, meas.width_partial, meas.width_core = self._cross_width(tape, L, path, top)
+                meas.width_view_deg = self._width_view_deg
+
+        # [P] what else could be the line, and why this one was chosen
+        meas.alternatives = self._alternatives(best, cands, getattr(self, "_used", set()), (H, W), hypo)
+        rival = next((k_ for k_ in cands if k_ is not best and k_.pix is not None
+                      and self.prev_mask[k_.pix].mean() < 0.3), None)
+        f = best.feats
+        meas.evidence = {
+            "ground_motion": f.get("ground_motion"), "gm_ratio": f.get("gm_ratio"),
+            "gm_trusted": f.get("gm_trusted"),
+            "above_floor_edge": bool(f["on_limit"] > 0.5),
+            "top_start": bool(f["low"] < c.top_start_frac or (f["top_row"] <= top + 0.03 * H and f["low"] < 0.8)),
+            "width_ok": None, "blur": round(float(self.blur), 2), "score": round(best.score, 2),
+            "margin": None if rival is None else round(best.score - rival.score, 2),
+            "anchored": bool(f["low"] >= 0.6), "low": f["low"], "step": f["step"], "flat": f["flat"],
+            "tracked": bool(f["track"] >= 0.3), "vanish_px": self._vanishing_point(tape, 1 / s),
+        }
 
         # horizon self-estimate: where the tape width would become zero
         rows, thick, _, _, _ = self._profile(ys, xs)
@@ -498,6 +626,179 @@ class TapeDetector:
         c = self.cfg
         meas.clutter, meas.glare_frac, meas.quality = measure_quality(loc, hsv[..., 1], edges, glare, top,
                                                                       c.contrast_min, c.s_max, tape, cands, best)
+
+    # ------------------------------------------------------------------ round 4 [P] helpers
+    @staticmethod
+    def _inherit_perspective(cands, parent_of):
+        """[P2] A blob that was split (tape + glow, or a corner the row-by-row trace cut short) has the perspective
+        evidence of the pieces cut out of it: its own thickness profile across a corner or a glow means nothing.
+        Without this, the one-sided cue gave the straight piece cut out of an L-shaped corner +1 and the corner 0,
+        so the straight piece won and the trace no longer turned the corner in time (simulator zigzags: the
+        cross-track error doubled). Only when the blob is as crisp, glare-free and flat-topped as the piece: a blob
+        with a soft glow attached keeps its own (on the real footage it would win over the tape again), and so does
+        a blob that itself widens far away (a reflection), or one of which the piece is only a crumb."""
+        by_label = {k.label: k for k in cands}
+        for child, parent in parent_of.items():
+            c, p = by_label.get(child), by_label.get(parent)
+            if c is None or p is None:
+                continue
+            if p.feats["sharp"] < 0.8 * c.feats["sharp"] or p.feats["glare"] > c.feats["glare"] + 0.1 \
+                    or (p.feats.get("flat") or 1.0) < 0.8 * (c.feats.get("flat") or 1.0):
+                continue          # a soft glow is attached to the piece: the parent is not more of the same tape
+            if p.feats["persp"] < -0.2 or c.pix[0].size < 0.25 * p.pix[0].size:
+                continue          # the blob itself widens far away (a reflection), or the piece is only a crumb of it
+            gain = c.feats["persp"] - p.feats["persp"]
+            if gain > 0:
+                p.score += gain
+                p.feats["persp"] = c.feats["persp"]
+
+    @staticmethod
+    def _perspective(r, rexp):
+        """Perspective cue, -1 .. 1, from r = thickness of the near half of a band / thickness of its far half and
+        rexp = the same ratio expected for a STRAIGHT band on the floor going away from the car (camera model).
+
+        [P2] One-sided: a tape on the floor always gets thinner towards the horizon, a reflection of a vertical
+        object (window frame, chair leg) keeps its width or widens. How much thinner is NOT a good test: a bend
+        that turns sideways is much thinner far away (its far part is seen edge-on), and with a geometry wrong by
+        10 deg (the saved one of the first runs) the expected ratio is wrong by 2-3x. The old two-sided test gave the
+        curved tape -1 with the correct geometry (34 deg down: the horizon far above the picture, rexp ~1.3, the
+        bend measured ~3). So: thinner by at least the expected amount (capped: never ask for more than ~40 %)
+        = +1, same width = 0, wider = negative; only an absurd thinning (a soft comet of light: beyond 4x the
+        expected ratio, nothing left at 10x) loses the bonus again (never below 0)."""
+        m = math.log(max(r, 0.2))
+        e = math.log(max(rexp, 1.0))
+        need = float(np.clip(e, 0.12, 0.35))
+        p = float(np.clip(m / need, -1.0, 1.0))
+        over = m - e - math.log(4.0)
+        if over > 0:
+            p = min(p, float(np.clip(1.0 - over / math.log(2.5), 0.0, 1.0)))
+        return p
+
+    def forget_line(self):
+        """The line of this frame was NOT accepted after all (Perception's checks): do not track it."""
+        self.prev_mask = None
+
+    @staticmethod
+    def _gray_world(img, strength=0.8):
+        """Same white balance as preprocess.gray_world, done by OpenCV in uint8 (10x faster on the Pi)."""
+        means = np.array(cv2.mean(img)[:3]) + 1e-6
+        gain = 1 + strength * (means.mean() / means - 1)
+        return cv2.multiply(img, np.array([gain[0], gain[1], gain[2], 1.0]))
+
+    def _measure_blur(self, L, g_peak, top):
+        """How blurred is this frame (motion blur at speed, focus)? Width of the STRONGEST brightness steps: on a
+        4x smaller copy, a step is a cell whose neighbourhood spans many grey levels; its width in pixels is that
+        span divided by the steepest slope found there (a sharp border: 2 px; 12 px of motion blur: about 12 px).
+        self.blur = 0 (sharp) .. 1 (about 12 px or more at the processing size), smoothed over frames; a frame with
+        no clear step keeps the last value."""
+        H, W = L.shape
+        Ls = cv2.resize(L[top:], (W // 4, max((H - top) // 4, 1)), interpolation=cv2.INTER_AREA)
+        k = np.ones((5, 5), np.uint8)
+        span = cv2.subtract(cv2.dilate(Ls, k), cv2.erode(Ls, k)).astype(np.float32)
+        gp = cv2.dilate(g_peak[top:][1::4, 1::4][:Ls.shape[0], :Ls.shape[1]], np.ones((3, 3), np.uint8))
+        span = span[:gp.shape[0], :gp.shape[1]]
+        strong = span >= max(30.0, 0.5 * float(span.max()))
+        self.blur_px = None
+        if np.count_nonzero(strong) >= 12:
+            # (70th percentile, not the median: motion blur has a direction and leaves the borders that run along
+            # it sharp)
+            width = float(np.percentile(span[strong] / np.maximum(gp[strong], 1.0), 70))
+            self.blur_px = width
+            b = float(np.clip((width - 2.5) / 10.0, 0.0, 1.0))
+            self.blur = 0.5 * self.blur + 0.5 * b
+        return self.blur
+
+    @staticmethod
+    def _flatness(loc_win, mm, cnts):
+        """Brightness profile across a blob: 1 = flat top (an object with a border: the brightness just inside the
+        border is already that of the middle), lower = a soft bump that keeps getting brighter towards its middle
+        (a reflection). Compared: the mean 'brighter than the floor' in the shoulder (15-40 % of the way in) and in
+        the core (60-100 %), holes (wrinkles) filled. None when the blob is too thin to tell."""
+        if not cnts:
+            return None
+        filled = np.zeros_like(mm)
+        cv2.drawContours(filled, cnts, -1, 1, -1)
+        d = cv2.distanceTransform(filled, cv2.DIST_L2, 3)
+        dmax = float(d.max())
+        if dmax < 4.0:
+            return None
+        core = (d >= 0.6 * dmax).astype(np.uint8)
+        shoulder = ((d >= 0.15 * dmax) & (d < 0.4 * dmax)).astype(np.uint8)
+        if not shoulder.any():
+            return None
+        lw = loc_win.astype(np.float32)
+        return float(cv2.mean(lw, mask=shoulder)[0] / max(cv2.mean(lw, mask=core)[0], 1.0))
+
+    def _vanishing_point(self, tape, scale):
+        """Where the two borders of a STRAIGHT piece of tape meet in the picture (full-frame pixels), or None.
+        For a tape lying straight on the floor this point is on the horizon: a calibration signal that needs no
+        ruler (the camera pitch follows from its row). Only given when both borders are straight lines (residual
+        under 1.5 px over at least 25 rows) and clearly converge."""
+        rows = np.nonzero(tape.any(1))[0]
+        if rows.size < 25:
+            return None
+        rows = rows[::max(1, rows.size // 40)]
+        left = np.array([np.argmax(tape[r]) for r in rows], float)
+        right = np.array([tape.shape[1] - 1 - np.argmax(tape[r, ::-1]) for r in rows], float)
+        inner = (left > 2) & (right < tape.shape[1] - 3)
+        if inner.sum() < 12:
+            return None
+        r, left, right = rows[inner].astype(float), left[inner], right[inner]
+        (al, bl), (ar, br) = np.polyfit(r, left, 1), np.polyfit(r, right, 1)
+        res = max(float(np.abs(left - (al * r + bl)).mean()), float(np.abs(right - (ar * r + br)).mean()))
+        if res > 1.5 or ar - al < 0.03:
+            return None
+        v0 = (bl - br) / (ar - al)
+        return (round(float((al * v0 + bl) * scale), 1), round(float(v0 * scale), 1))
+
+    def _alternatives(self, best, cands, used, shape, hypo=()):
+        """Other plausible lines of this frame for the tracking layer (TrackResult.alternatives): candidates that
+        are not part of the chosen tape, most plausible first, at most 3, each as a polyline in the car frame."""
+        c = self.cfg
+        taken = np.zeros(shape, bool)
+        if best is not None:
+            taken[best.pix] = True
+        out = []
+        hypo = list(hypo)
+        pool = hypo + [k for k in cands if not any(k is h for h in hypo)]
+        for k in pool:
+            if len(out) >= 3:
+                break
+            if k is best or k.pix is None or k.label in used or k.score < c.min_score - c.alt_margin:
+                continue
+            if taken[k.pix].mean() > 0.3:
+                continue
+            path = self._axis_path(k)
+            if path is None:
+                continue
+            taken[k.pix] = True
+            f = k.feats
+            why = ("starts at the top of the picture" if f.get("top_start") else
+                   "does not move like the floor" if (f.get("ground_motion") is not None
+                                                       and f["ground_motion"] < c.motion_veto) else
+                   "on the floor limit" if f.get("on_limit", 0) > 0.5 else
+                   "second best" if k.score >= c.min_score else "weak")
+            out.append({"path_m": [(round(float(x), 3), round(float(z), 3)) for x, z in path],
+                        "score": round(float(k.score), 2), "p_tape": f.get("p_tape"), "why": why,
+                        "ground_motion": f.get("ground_motion")})
+        return out
+
+    def _axis_path(self, cand, bins=8):
+        """A blob as a short polyline on the floor (car frame), ordered from the car outwards: centres of slices
+        along its main axis."""
+        G = self._ground(cand, limit=500)
+        if len(G) < 12:
+            return None
+        m = G.mean(0)
+        ev, evec = np.linalg.eigh(np.cov((G - m).T) + 1e-9 * np.eye(2))
+        a = (G - m) @ evec[:, 1]
+        edges = np.linspace(a.min(), a.max() + 1e-9, bins + 1)
+        idx = np.clip(np.searchsorted(edges, a, side="right") - 1, 0, bins - 1)
+        pts = [G[idx == i].mean(0) for i in range(bins) if np.count_nonzero(idx == i) >= 3]
+        if len(pts) < 2:
+            return None
+        pts = np.array(pts)
+        return pts if np.hypot(*pts[0]) <= np.hypot(*pts[-1]) else pts[::-1]
 
     # ------------------------------------------------------------------ learning
     def _colour_texture_width(self, img, hsv, L, mm, ring, win, contrast, rows, thick, cent):
@@ -523,7 +824,8 @@ class TapeDetector:
             if np.all(np.isfinite(X)) and np.all(np.isfinite(Z)):
                 width = abs(float(X[1] - X[0]))
         tape_w = max(self.cfg.tape_width_m, 1e-3)
-        return dict(rel_light=round((l_in - l_fl) / max(l_fl, 8.0), 3), sat=round(sat / 255.0, 3),
+        return dict(step=round((l_in - l_fl) / max(contrast, 1.0), 3),
+                    rel_light=round((l_in - l_fl) / max(l_fl, 8.0), 3), sat=round(sat / 255.0, 3),
                     da=round(lab[0, 1] - lab[1, 1], 2), db=round(lab[0, 2] - lab[1, 2], 2),
                     texture=round(l_sd / max(contrast, 1.0), 3),
                     log_width=round(math.log(max(width, 0.2 * tape_w) / tape_w), 3) if width else 0.0)
@@ -568,10 +870,10 @@ class TapeDetector:
         return np.stack([X[ok], Z[ok]], 1)
 
     def _trace_path(self, best, cands, W, H, top):
-        """Walk along the tape on the floor: from its nearest point, step `step_m` ahead, re-centre on the tape
-        pixels within `radius_m`, and turn with them (corners). Where the tape stops, look for another piece of
-        tape straight ahead within `gap_max_m` (a hole in the tape) and jump to it. Also walks backwards from the
-        start, in case the best piece is the one after a hole.
+        """Walk along the tape on the floor: from its nearest point, step `step_w` tape widths ahead, re-centre on
+        the tape pixels within `radius_w` tape widths, and turn with them (corners). Where the tape stops, look for
+        another piece of tape straight ahead within `gap_max_m` (a hole in the tape) and jump to it. Also walks
+        backwards from the start, in case the best piece is the one after a hole.
 
         Returns (points (n, 2) ordered near -> far, gaps [(s_start, s_end)] in metres along the path,
         end_in_view: True = the tape stops inside the picture, False = it leaves the picture), or None."""
@@ -580,8 +882,13 @@ class TapeDetector:
         if len(P) < 10:
             return None
         z0 = P[:, 1].min()
-        start = P[P[:, 1] < z0 + 0.05].mean(0)
-        near = P[np.hypot(*(P - start).T) < 0.15]
+        # [P] The walk is sized for the tape width. When the geometry is wrong the band measures 2-3x wider in
+        # "metres" (first real runs): with a 4.5 cm radius the walk then wandered INSIDE the band, along its
+        # wrinkles and its ragged end. Steps and radius grow with the measured width of the band.
+        k = self._walk = float(np.clip(self._band_width_m(best) / max(c.tape_width_m, 1e-3), 1.0, 5.0))
+        tw = self._unit()
+        start = P[P[:, 1] < z0 + 1.0 * tw].mean(0)
+        near = P[np.hypot(*(P - start).T) < 3.0 * tw]
         cov = np.cov((near - near.mean(0)).T) if len(near) >= 5 else np.eye(2)
         ev, evec = np.linalg.eigh(cov)
         d0 = evec[:, 1] if ev[1] > 1.5 * ev[0] else np.array([0.0, 1.0])
@@ -600,12 +907,19 @@ class TapeDetector:
             inside = float(mine[k.pix].mean())
             if inside < 0.1 and k.score >= c.gap_min_score and self._same_tape(k, best):
                 others.append(k)
-            elif (k.pix[0].size > 1.05 * best.pix[0].size and inside > 0.3
+            elif (k.pix[0].size > 1.05 * best.pix[0].size and (inside > 0.3 or self._contains(k, best, (H, W)))
                   and k.feats.get("sharp", 0) >= 0.8 * best.feats.get("sharp", 0)
-                  and k.score >= best.score - 1.5):
+                  # [P2] compared on what they look like: without the perspective cue (a blob that turns a corner
+                  # has no meaningful one, the straight piece cut out of it gets up to +1) nor the tracking bonus
+                  # (the bigger blob reaches where the line was not seen yet)
+                  and self._looks(k) >= self._looks(best) - 1.5):
                 parents.append(k)
         extra = np.vstack([self._ground(k) for k in parents]) if parents else None
-        used = {best.label}
+        used = self._used = {best.label}
+        self._vertices, self._view = 0, (W, H, top)
+        # [P2] does the tape come in at the bottom of the picture? (then its arrival at a vertex may be short)
+        (_, v_start), = self.cam.ground_to_pixel(np.array([start[0]]), np.array([start[1]]))
+        self._from_bottom = bool(np.isfinite(v_start) and v_start > 0.93 * H)
         fwd, gaps_f, why = self._march(start, d0, P, others, used, extra)
         back, gaps_b, _ = self._march(start, -d0, P, others, used, extra)
         pts = np.array(back[::-1] + [tuple(start)] + fwd)
@@ -618,56 +932,297 @@ class TapeDetector:
             ib = int(np.argmin(np.hypot(*(pts - b).T)))
             gaps.append((round(float(min(s[ia], s[ib])), 3), round(float(max(s[ia], s[ib])), 3)))
         # does the tape end inside the picture, or does it continue out of it?
-        end, d_end = pts[-1], pts[-1] - pts[-2]
-        d_end = d_end / max(np.hypot(*d_end), 1e-6)
-        probe = end + 0.06 * d_end
-        (u, v), = self.cam.ground_to_pixel(np.array([probe[0]]), np.array([probe[1]]))
-        inside = (why == "no tape" and np.isfinite(u) and np.isfinite(v) and 0.03 * W < u < 0.97 * W
-                  and top + 0.04 * H < v < H and probe[1] < 1.0)     # farther: too few pixels to be sure
+        inside = why == "no tape" and self._ends_in_view(pts[-1], pts[-1] - pts[-2])
+        if inside and self._bright_beyond(pts[-1], pts[-1] - pts[-2]):
+            inside = False      # [P2] the tape runs into a bright glow: its end is not seen, it may go on in there
         return pts, sorted(gaps), bool(inside)
+
+    @staticmethod
+    def _looks(k):
+        """A candidate's score without the perspective cue and the tracking bonus (see the hand score)."""
+        return k.score - k.feats.get("persp", 0.0) - 0.4 * k.feats.get("track", 0.0)
+
+    @staticmethod
+    def _contains(k, best, shape):
+        """[P2] Does blob k contain most of `best` (best was cut out of it)? An L-shaped blob round a corner can be
+        more than 3x the straight piece cut out of it: "30 % of k inside best" missed it, the walk then had no way
+        round the corner (simulator, 90 deg corner after a hole)."""
+        m = np.zeros(shape, bool)
+        m[k.pix] = True
+        return bool(m[best.pix].mean() > 0.8)
+
+    def _bright_beyond(self, end, d_end):
+        """[P2] Is the floor just past the tip of the tape (0.7-1.8 tape widths on, straight on and 30 deg either
+        side) brighter than half-way between the floor next to the tape and the tape? Then the tape may go on into
+        a glow of reflected light that swallows its contrast (simulator: an s-curve crossing a soft reflection was
+        cut where the glow starts; five such frames in a row stopped the car, "end of line"). A real end is followed
+        by plain floor. (Not aside: a corner the walk did not take is still reported as an end, as before - the
+        tracking layer relies on that for its corner manoeuvre.)"""
+        if getattr(self, "_bright", None) is None:
+            return False
+        L, l_floor, l_tape = self._bright
+        if l_tape - l_floor < 10:
+            return False
+        tw = self._unit()
+        d = np.asarray(d_end, float) / max(float(np.hypot(*d_end)), 1e-6)
+        H, W = L.shape
+        thr = 0.5 * (l_floor + l_tape)
+        r = np.linspace(0.7, 1.8, 6) * tw
+        for a in np.radians([0.0, -30.0, 30.0]):
+            e = np.array([d[0] * math.cos(a) - d[1] * math.sin(a), d[0] * math.sin(a) + d[1] * math.cos(a)])
+            Q = np.asarray(end, float) + r[:, None] * e
+            uv = self.cam.ground_to_pixel(Q[:, 0], Q[:, 1])
+            ok = np.all(np.isfinite(uv), axis=1)
+            u, v = np.round(uv[ok, 0]).astype(int), np.round(uv[ok, 1]).astype(int)
+            inside = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+            if inside.sum() >= 4 and np.median(L[v[inside], u[inside]]) > thr:
+                return True
+        return False
+
+    def _ends_in_view(self, end, d_end):
+        """Would the tape, going on 1.2 tape widths past `end` in direction `d_end`, still be inside the picture (on
+        the floor, nearer than 1 m)? If so and there is no tape there, the tape really ends in view."""
+        W, H, top = self._view
+        d_end = np.asarray(d_end, float) / max(float(np.hypot(*d_end)), 1e-6)
+        probe = np.asarray(end, float) + 1.2 * self._unit() * d_end
+        (u, v), = self.cam.ground_to_pixel(np.array([probe[0]]), np.array([probe[1]]))
+        return bool(np.isfinite(u) and np.isfinite(v) and 0.03 * W < u < 0.97 * W
+                    and top + 0.04 * H < v < 0.96 * H and probe[1] < 1.0)   # farther: too few pixels to be sure;
+        #                                   ([P2] the bottom edge too: a sliver of tape along it may go on just below)
+
+    def _cross_width(self, tape, L, path, top, half_w=2.4, step_w=0.04, gap_w=0.2):
+        """[P2] Width of the tape ON THE FLOOR, measured across it: at each inner point of the traced path, a cut
+        along the floor normal of the path is projected into the picture. Along the cut, the band is the run of
+        samples brighter than half-way between the floor (the darker part of the cut) and the selected tape pixels
+        (creases up to gap_w tape widths bridged; the cut spans +-half_w tape widths). Returns (median band width
+        of the nearer half of the cuts in metres or None, partial, median width of the selected pixels alone or
+        None).
+
+        Why not a horizontal run of the selected pixels, as before: on a bend, or on a tape crossing the picture
+        sideways, a row of pixels cuts the band at a slant (the old slant correction used the IMAGE angle; the slant
+        that matters is the one on the floor); the selected blob is often only a sliver of the wide, wrinkled tape
+        (cut along its creases); and a band that leaves the picture by its side or its corner (the car turning,
+        frames 27-30 of session 104325) only shows part of its width. All three measured "a 1-2 cm wide band" with
+        the correct geometry, and were vetoed once it was trusted. `partial` = fewer than two cuts end on the floor
+        on both sides (the band runs out of the picture or above the floor limit): the width is then only a lower
+        bound, never proof of a too-thin band. The selected pixels alone are a lower bound of the band (proof of a
+        too-WIDE band, without counting a glow attached to the tape)."""
+        self._width_view_deg = None
+        H, W = tape.shape
+        P = np.asarray(path, float)
+        if len(P) < 3:
+            return None, False, None
+        s_along = np.r_[0.0, np.cumsum(np.hypot(*np.diff(P, axis=0).T))]
+        n_s = int(round(half_w / step_w))
+        gap = int(round(gap_w / step_w))
+        tw = self._unit()                              # (x the walk scale: a band 2-3x too wide, a wrong geometry)
+        offs = np.arange(-n_s, n_s + 1) * step_w * tw
+        bands, cores, cuts, views = [], [], [], []
+        # inner points only (the two ends of the path: the tape's own end, or the picture's), nearest first, until
+        # the nearer half of them gave a whole cut (best resolution, and about half the cost)
+        w1 = float(self.cfg.tape_width_m)              # (the end caps: one tape width, not scaled)
+        inner = [i for i in range(1, len(P) - 1)
+                 if s_along[i] >= 0.4 * w1 and s_along[-1] - s_along[i] >= 0.4 * w1]
+        need = max(2, (len(inner) + 1) // 2)
+        for i in inner:
+            if len(cuts) - sum(cuts) >= need:
+                break
+            d = P[i + 1] - P[i - 1]
+            nd = math.hypot(*d)
+            if nd < 1e-6:
+                continue
+            Q = P[i] + offs[:, None] * (np.array([-d[1], d[0]]) / nd)
+            uv = self.cam.ground_to_pixel(Q[:, 0], Q[:, 1])
+            if not np.all(np.isfinite(uv)):
+                continue
+            u, v = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
+            inside = (u >= 1) & (u < W - 1) & (v >= max(top, 0) + 1) & (v < H - 1)
+            if inside.sum() < 10:
+                continue
+            on_t = np.zeros(offs.size, bool)
+            on_t[inside] = tape[v[inside], u[inside]]
+            lo, hi = self._run(on_t, n_s, gap)
+            if lo is None:
+                continue
+            lv = np.zeros(offs.size, np.float32)
+            lv[inside] = L[v[inside], u[inside]]
+            l_tape = float(np.median(lv[lo:hi + 1][on_t[lo:hi + 1]]))
+            l_floor = float(np.percentile(lv[inside], 20))
+            band = on_t | (inside & (lv >= 0.5 * (l_tape + l_floor)))
+            blo, bhi = self._run(band, lo, gap)
+            cores.append((hi - lo + 1) * step_w * tw)
+            bands.append((bhi - blo + 1) * step_w * tw)
+            views.append(math.degrees(math.atan2(self.cam.height_m, max(float(np.hypot(*P[i])), 1e-3))))
+            cuts.append(bool(blo == 0 or bhi == offs.size - 1 or not inside[blo - 1] or not inside[bhi + 1]))
+        if not bands:
+            return None, False, None
+        bands, cores, cuts = np.array(bands), np.array(cores), np.array(cuts)
+        self._width_view_deg = float(np.median(views[:need]))      # how steeply the cuts were seen (Perception)
+        core = float(np.median(cores[:need])) if len(cores) >= 2 else None
+        if np.count_nonzero(~cuts) >= 2:
+            return float(np.median(bands[~cuts][:need])), False, core
+        return (float(np.median(bands[:need])) if len(bands) >= 2 else None), True, core
+
+    @staticmethod
+    def _run(on, c, gap):
+        """The run of True samples around index c (or the nearest True one), bridging holes of up to `gap`
+        samples: (first, last) index, or (None, None)."""
+        if not on[c]:
+            idx = np.flatnonzero(on)
+            if idx.size == 0 or abs(int(idx[np.argmin(np.abs(idx - c))]) - c) > gap:
+                return None, None
+            c = int(idx[np.argmin(np.abs(idx - c))])
+        idx = np.flatnonzero(on)
+        k = int(np.searchsorted(idx, c))
+        lo = hi = k
+        while lo > 0 and idx[lo] - idx[lo - 1] <= gap + 1:
+            lo -= 1
+        while hi < idx.size - 1 and idx[hi + 1] - idx[hi] <= gap + 1:
+            hi += 1
+        return int(idx[lo]), int(idx[hi])
+
+    def _band_width_m(self, cand):
+        """Width of a blob on the floor (metres, with the current camera model) at its widest place: the biggest
+        circle that fits inside it (distance transform), its horizontal diameter put on the floor. 0 if unknown."""
+        ys, xs = cand.pix
+        x0, y0 = int(xs.min()), int(ys.min())
+        m = np.zeros((int(ys.max()) - y0 + 3, int(xs.max()) - x0 + 3), np.uint8)
+        m[ys - y0 + 1, xs - x0 + 1] = 1
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))       # (wrinkles)
+        d = cv2.distanceTransform(m, cv2.DIST_L2, 3)
+        _, r, _, (cx, cy) = cv2.minMaxLoc(d)
+        u, v = cx + x0 - 1, cy + y0 - 1
+        X, Z = self.cam.pixel_to_ground(np.array([u - r, u + r], float), np.array([v, v], float))
+        return abs(float(X[1] - X[0])) if np.all(np.isfinite(X)) else 0.0
 
     def _march(self, p, d, pool, others, used, extra=None):
         c = self.cfg
         p, d = np.asarray(p, float), np.asarray(d, float)
         pts, gaps, length, trail = [], [], 0.0, [p]
         cos_max_turn = math.cos(math.radians(75))
+        vertex_at, vertex_len, vertex_why = None, 0.0, None   # [P2] right after the last sharp vertex taken
+        leg_min = 3.0 * c.tape_width_m     # (times the walk scale) a zigzag leg, not a crease of a wide band
+
+        def stop(why):
+            # a sharp vertex is only kept when the walk really went on along the exit leg: at least 3 tape widths,
+            # or until the leg leaves the picture
+            if vertex_at is not None and length - vertex_len < leg_min * getattr(self, "_walk", 1.0) and not (
+                    len(pts) - vertex_at >= 1 and not self._ends_in_view(pts[-1], d)):
+                del pts[vertex_at - 1:]
+                return pts, gaps, vertex_why        # (the walk ends at the vertex, as without this search)
+            return pts, gaps, why
+
+        tw = self._unit()
         while length < c.path_max_m:
-            q = p + c.step_m * d
+            k = getattr(self, "_walk", 1.0)
+            q = p + c.step_w * tw * d
             rel = pool - p
-            sel = (np.hypot(*(pool - q).T) < c.radius_m) & (rel @ d > 0.01)
+            sel = (np.hypot(*(pool - q).T) < c.radius_w * tw) & (rel @ d > 0.2 * tw)
+            why = None
             if sel.sum() >= 3:
                 nxt = pool[sel].mean(0)
                 step = nxt - p
                 n = math.hypot(*step)
-                if n < 0.008:
-                    return pts, gaps, "no tape"
-                nd = step / n
-                if nd @ d < cos_max_turn:
-                    return pts, gaps, "turned back"
-                p, d, length = nxt, nd, length + n
-                pts.append(tuple(p))
-                trail.append(p)
-                continue
-            if extra is not None:          # the bigger blob around the best one continues here (a corner)
+                if n < 0.16 * tw:
+                    why = "no tape"
+                elif step @ d < cos_max_turn * n:
+                    why = "turned back"
+                elif len(trail) > 4 and float(np.min(np.hypot(*(np.array(trail[:-3]) - nxt).T))) < 0.5 * tw:
+                    why = "turned back"     # [P2] back onto its own track: a U-turn round the tip of a wide band
+                else:
+                    p, d, length = nxt, step / n, length + n
+                    pts.append(tuple(p))
+                    trail.append(p)
+                    continue
+            if extra is not None:   # the bigger blob around the best one continues here (a corner; [P2] also when
+                #                     the step came out too short or turned back: retry with it)
                 pool, extra = np.vstack([pool, extra]), None
                 continue
-            # where the tape stops, aim the search along the last ~10 cm (the very last step is noisy)
-            back = next((q for q in reversed(trail) if math.hypot(*(p - q)) >= 0.10), trail[0])
-            dg = p - back
-            dg = dg / math.hypot(*dg) if math.hypot(*dg) > 0.02 else d
-            jump = self._gap_ahead(p, dg, others, used) if len(gaps) < self.MAX_JUMPS else None
-            if jump is None or jump[2][1] > self.MAX_JUMP_Z:
-                return pts, gaps, "no tape"
-            cand, G, entry = jump
-            used.add(cand.label)
-            pool = np.vstack([pool, G])
-            n = math.hypot(*(entry - p))
-            gaps.append((p.copy(), entry.copy()))
-            d = (entry - p) / max(n, 1e-6)
-            p, length = entry, length + n
+            if why is None:
+                # where the tape stops, aim the search along the last ~2 tape widths (the very last step is noisy)
+                back = next((q for q in reversed(trail) if math.hypot(*(p - q)) >= 2.0 * tw), trail[0])
+                dg = p - back
+                dg = dg / math.hypot(*dg) if math.hypot(*dg) > 0.4 * tw else d
+                jump = self._gap_ahead(p, dg, others, used) if len(gaps) < self.MAX_JUMPS else None
+                if jump is not None and jump[2][1] <= self.MAX_JUMP_Z:
+                    cand, G, entry = jump
+                    used.add(cand.label)
+                    pool = np.vstack([pool, G])
+                    n = math.hypot(*(entry - p))
+                    gaps.append((p.copy(), entry.copy()))
+                    d = (entry - p) / max(n, 1e-6)
+                    p, length = entry, length + n
+                    pts.append(tuple(p))
+                    trail.append(p)
+                    continue
+                why = "no tape"
+            # [P2] a sharp vertex of the same tape (zigzag)? Its exit leg is right next to the arrival leg
+            arrived = length - vertex_len if vertex_at is not None else length
+            # (the arrival must be a leg, 2 tape widths, not a crease of a wide band - unless it comes in at the
+            #  bottom of the picture: the vertex is near the car, the picture shows no more of the arrival leg)
+            need_in = (1.0 if vertex_at is None and getattr(self, "_from_bottom", False) else 2.0) * c.tape_width_m * k
+            if self._vertices >= self.MAX_VERTICES or arrived < need_in:
+                return stop(why)
+            # (the exit leg may be a separate piece of the same tape: cut from the corner along a crease)
+            near = [o for o in others if o.label not in used and len(self._ground_of(o))
+                    and float(np.min(np.hypot(*(self._ground_of(o) - p).T))) < 2.5 * c.tape_width_m * k]
+            turn = self._vertex_exit(p, d, np.vstack([pool] + [o._ground for o in near]) if near else pool, trail, k)
+            if turn is None:
+                return stop(why)
+            used.update(o.label for o in near)
+            entry, d, pool = turn
+            self._vertices += 1
+            length += math.hypot(*(entry - p))
+            p = entry
             pts.append(tuple(p))
-            trail.append(p)
-        return pts, gaps, "far"
+            trail = [p]
+            vertex_at, vertex_len, vertex_why = len(pts), length, why
+        return stop("far")
+
+    def _vertex_exit(self, p, d, pool, trail, k):
+        """[P2] The walk stopped at p, heading d: is this a SHARP vertex of the same tape (a 120 deg zigzag) rather
+        than its end? The walk cannot turn more than 75 deg in one step and only looks ahead, so on the simulator's
+        120 deg zigzag it reported the tape ENDING at the vertex (end_in_view: the car stopped, "end of line").
+        Look around the vertex in a ring of 0.9 - 2.5 tape widths, among the tape's OWN floor points (the blob the
+        walk follows: a reflection elsewhere in the picture is not in it), leaving out the band of the arrival leg:
+        what is left must be one tape-wide leg (not a wide glow, not a few stray pixels) pointing neither straight
+        on (the walk would have followed it) nor straight back. Returns (entry point on the exit leg, its
+        direction, the pool without the arrival leg - so the walk cannot come back along it) or None."""
+        w = self.cfg.tape_width_m * k
+        dist = np.hypot(*(pool - p).T)
+        ring = (dist > 0.9 * w) & (dist < 2.5 * w)
+        n_ring = int(np.count_nonzero(ring))
+        if n_ring < 8:
+            return None
+        arrival = np.array(trail[-10:]) if len(trail) >= 3 else np.array([p - 4.0 * w * d, p])
+        on_arrival = self._dist_to_polyline(pool, arrival) < 1.0 * w     # (the walk may run off-centre)
+        exit_pts = pool[ring & ~on_arrival]
+        if len(exit_pts) < 8 or len(exit_pts) < 0.1 * n_ring:
+            return None
+        e = exit_pts.mean(0) - p
+        ne = math.hypot(*e)
+        if ne < 0.5 * w:
+            return None
+        e = e / ne
+        if e @ d > math.cos(math.radians(30)) or -(e @ d) > math.cos(math.radians(20)):
+            return None
+        lat = (exit_pts - p) @ np.array([-e[1], e[0]])
+        if np.percentile(lat, 90) - np.percentile(lat, 10) > 1.8 * w:
+            return None                   # a wide blob, not a tape leg
+        return exit_pts.mean(0), e, pool[~on_arrival]
+
+    @staticmethod
+    def _dist_to_polyline(X, T):
+        """Distance of points X (n, 2) to the polyline T (m, 2)."""
+        best = np.hypot(*(X - T[-1]).T)
+        for a, b in zip(T[:-1], T[1:]):
+            ab = b - a
+            L2 = float(ab @ ab)
+            if L2 < 1e-12:
+                continue
+            t = np.clip(((X - a) @ ab) / L2, 0.0, 1.0)
+            best = np.minimum(best, np.hypot(*(X - a - t[:, None] * ab).T))
+        return best
 
     @staticmethod
     def _same_tape(k, best):
@@ -686,9 +1241,22 @@ class TapeDetector:
             return False
         return f.get("sharp", 0.0) >= 0.6 * b.get("sharp", 0.0)
 
+    def _unit(self):
+        """[P2] The length unit of the trace: one tape width (tape_width_m, from the Param tape_width_cm) times the
+        walk scale (a band that measures 2-3x too wide with a wrong geometry). Nothing in the trace assumes a 5 cm
+        tape: the team's tape is 3 cm."""
+        return float(self.cfg.tape_width_m) * float(getattr(self, "_walk", 1.0))
+
+    def _ground_of(self, cand):
+        """A candidate's floor points (subsampled), computed once."""
+        if not hasattr(cand, "_ground"):
+            cand._ground = self._ground(cand, limit=800)
+        return cand._ground
+
     def _gap_ahead(self, p, d, others, used):
         """The nearest other candidate lying straight ahead within gap_max_m (a cone that widens a little)."""
         c = self.cfg
+        tw = float(c.tape_width_m)      # (one tape width, NOT times the walk scale: as tuned on the real runs)
         best = None
         for k in others:
             if k.label in used:
@@ -701,12 +1269,12 @@ class TapeDetector:
             rel = G - p
             along = rel @ d
             lat = np.abs(rel @ np.array([-d[1], d[0]]))
-            sel = (along > 0.005) & (along < c.gap_max_m) & (lat < 0.03 + 0.35 * along)
+            sel = (along > 0.1 * tw) & (along < c.gap_max_m) & (lat < 0.6 * tw + 0.35 * along)
             if sel.sum() < 3:
                 continue
             a_min = float(along[sel].min())
             if best is None or a_min < best[0]:
-                entry = G[sel & (along < a_min + 0.04)].mean(0)
+                entry = G[sel & (along < a_min + 0.8 * tw)].mean(0)
                 best = (a_min, k, G, entry)
         return None if best is None else best[1:]
 

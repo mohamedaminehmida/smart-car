@@ -105,7 +105,8 @@ def test_engage_ticks_frames_disengage_makes_a_complete_session(tmp_path):
     folder = only_session(core)
     assert os.path.basename(folder).endswith(f"_{core.cfg['auto_model']}_s{core.cfg['auto_safety']}")   # [C1] Params
     files = set(os.listdir(folder))
-    assert {"meta.json", "telemetry.jsonl", "events.jsonl", "raw.mp4", "overlay.mp4", "summary.json"} <= files
+    assert {"meta.json", "telemetry.jsonl", "events.jsonl", "raw.avi", "overlay.avi", "summary.json",
+            "detector.jsonl", "system.jsonl"} <= files
 
     meta = json.load(open(os.path.join(folder, "meta.json")))
     assert meta["model"] == core.cfg["auto_model"] and meta["config"]["auto_speed"] == core.cfg["auto_speed"]
@@ -133,7 +134,7 @@ def test_engage_ticks_frames_disengage_makes_a_complete_session(tmp_path):
     assert summary["max_speed_pct"] > 0 and summary["time_searching_s"] > 0.1
     assert "obstacle" in summary["time_by_speed_limit_s"] and "cruise" in summary["time_by_speed_limit_s"]
 
-    for name in ("raw.mp4", "overlay.mp4"):
+    for name in ("raw.avi", "overlay.avi"):
         cap = cv2.VideoCapture(os.path.join(folder, name))
         n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         ok, img = cap.read()
@@ -169,7 +170,7 @@ def test_every_way_of_stopping_ends_the_session(tmp_path, how, reason):
     assert core.sessions.flush(10)
     summary = json.load(open(os.path.join(only_session(core), "summary.json")))
     assert summary["end_reason"] == reason
-    assert not os.path.exists(os.path.join(only_session(core), "raw.mp4"))     # session_video = none
+    assert session_log.video_file(only_session(core), "raw") is None          # session_video = none
 
 
 def test_recording_off_records_nothing(tmp_path):
@@ -236,7 +237,7 @@ def test_low_disk_stops_the_videos_but_keeps_the_data(tmp_path, monkeypatch):
     folder = only_session(core)
     summary = json.load(open(os.path.join(folder, "summary.json")))
     assert "free" in summary["video_note"]
-    assert not os.path.exists(os.path.join(folder, "raw.mp4"))
+    assert session_log.video_file(folder, "raw") is None
     assert len(read_jsonl(os.path.join(folder, "telemetry.jsonl"))) > 10
     assert any(e["kind"] == "disk" for e in read_jsonl(os.path.join(folder, "events.jsonl")))
 
@@ -309,7 +310,7 @@ def test_server_lists_downloads_and_deletes_sessions(client):
     assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
     zf = zipfile.ZipFile(io.BytesIO(r.content))
     assert zf.testzip() is None
-    assert f"{name}/summary.json" in zf.namelist() and f"{name}/overlay.mp4" in zf.namelist()
+    assert f"{name}/summary.json" in zf.namelist() and f"{name}/overlay.avi" in zf.namelist()
     assert json.loads(zf.read(f"{name}/summary.json"))["name"] == name
 
     r = c.get("/api/sessions/download-all?n=5")

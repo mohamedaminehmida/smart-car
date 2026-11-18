@@ -92,6 +92,15 @@ PARAMS = [
           hint="0 = hand-made score only, 1 = trained model only."),
     Param("tape_colour_memory", True, "Vision", "Tape detector: remember the tape colour while driving", kind="bool",
           hint="Learns the colour of the tape being followed (compared with the floor) and slowly follows small changes; blobs of another colour (shoe soles, other lines) lose points."),
+    # === [P] robust perception on the real floor (round 4): new Params go below this line ===
+    Param("floor_limit_auto", True, "Vision", "Estimate where the floor ends (walls, windows above it are ignored)",
+          kind="bool",
+          hint="Every frame, the end of the floor in the picture is estimated from the camera angle AND from the picture itself (wall/floor edge, clutter above the floor), smoothed over time. Whatever is above it cannot be the line - in every detector, also 'simple'. Off = only the camera angle (the old behaviour)."),
+    Param("tape_top_start", True, "Vision", "Tape detector: a line that starts at the top is only a hypothesis", kind="bool",
+          hint="A bright band that lives only in the upper part of the floor, not connected to the car's end of the picture, is usually a wall or a reflection. It is not followed (it is passed to the tracking as an alternative), unless it continues the line of the last frames."),
+    Param("tape_ground_motion", True, "Vision", "Tape detector: check that the line moves like the floor", kind="bool",
+          hint="While the car moves, a real line slides through the picture exactly as the floor does; the reflection of a window or a lamp hardly moves. Candidates that stay put are rejected. Needs the car's speed (camera speed measurement, else wheel power x 'Car speed at 100%')."),
+    # === [P] end ===
     Param("thr_mode", "auto", "Vision", "Threshold mode (simple)", kind="choice",
           choices=("auto", "manual")),
     Param("thr_value", 170, "Vision", "Manual threshold (simple)", 0, 255, 1, "int"),
@@ -114,9 +123,12 @@ PARAMS = [
           hint="Measure it with a ruler."),
     Param("cam_pitch_deg", 20.0, "Geometry", "Camera angle below horizontal (deg)", 0, 80, 0.5,
           hint="Use 'Calibrate camera angle' in the vision card instead of guessing."),
-    Param("cam_hfov_deg", 66.0, "Geometry", "Horizontal field of view (deg)", 40, 120, 1,
+    Param("cam_hfov_deg", 66.0, "Geometry", "Horizontal field of view (deg)", 25, 120, 1,
           hint="Camera Module 3 standard lens is about 66, the Wide version about 102. Most USB webcams: 60-78."),
-    Param("tape_width_cm", 5.0, "Geometry", "Tape width (cm)", 1, 15, 0.5),
+    Param("cam_full_fov", True, "Camera", "Pi camera: use the whole sensor (no zoom)", kind="bool",
+          hint="Asks the Pi camera for a sensor mode that sees the whole sensor. Off = let picamera2 choose, which on some cameras gives a cropped, zoomed-in 640x480 picture (about 22 deg wide instead of 52 on the first tests). Takes effect when the camera restarts."),
+    Param("tape_width_cm", 3.0, "Geometry", "Tape width (cm)", 1, 15, 0.5,
+          hint="Measure it with a ruler on the track. Every distance the car computes scales with it (the calibration uses it)."),
     Param("check_tape_width", True, "Geometry", "Reject bands that are not tape-wide (once calibrated)", kind="bool",
           hint="After the camera is calibrated, a bright band much wider or thinner than the real tape is a reflection, not the tape."),
     Param("tape_width_tol", 2.2, "Geometry", "Width tolerance (x)", 1.4, 4.0, 0.1,
@@ -155,6 +167,61 @@ PARAMS = [
           hint="1 lens height, 2 tilt + field of view, 4 straight ahead, 8 tilt gain, 16 pan gain, 32 servo lag, "
                "64 checked. Set by the calibration dialog; 0 = not calibrated."),
     # === [B] end ===
+    # === [G] smart camera (round 4): head chain, automatic calibration, self-check, Auto view ===
+    Param("head_hardware", "freenove", "Geometry", "Head hardware (fills the lever arms and the sensor mount)", kind="choice",
+          choices=("freenove", "printed_A", "printed_B"),
+          hint="Switching fills the known dimensions of that head and asks for a new Smart calibration. freenove = "
+               "the kit's acrylic head (lens about 9 cm high). printed_A = the printed head on its mast (lens 18 cm), "
+               "distance sensor on the tilt bracket with the camera. printed_B = the same head with the sensor on "
+               "the pan stage (always horizontal; recommended). See hardware/head_mount/README.md. Choosing the "
+               "value already selected changes nothing."),
+    Param("cam_roll_deg", 0.0, "Geometry", "Camera roll on its bracket (deg)", -20, 20, 0.1,
+          hint="How crooked the camera sits on the tilt bracket, about its viewing axis (+ = its right side lower). "
+               "Found by the smart calibration; it changes when the camera is taken off and put back (it is held by "
+               "a pin): press 'Recalibrate (camera remounted)'."),
+    Param("cam_mount_yaw_deg", 0.0, "Geometry", "Camera yaw on its bracket (deg)", -25, 25, 0.1,
+          hint="Small left / right angle of the camera on the bracket (+ = looks right). 0 after a full "
+               "calibration (it is part of 'straight ahead'); set by 'Recalibrate (camera remounted)'."),
+    Param("cam_lens_up_cm", 0.0, "Geometry", "Lens above the tilt axis (cm)", -5.0, 8.0, 0.1,
+          hint="Head lever arm, perpendicular to the viewing direction: how far the lens sits above the tilt "
+               "servo's axis when the bracket looks horizontally. 0 on the Freenove bracket; the printed head "
+               "(hardware/head_mount) gives its own value."),
+    Param("cam_lens_side_cm", 0.0, "Geometry", "Lens to the right of the pan axis (cm)", -5.0, 5.0, 0.1,
+          hint="Head lever arm: sideways distance from the pan servo's axis to the lens (+ = right). 0 when the "
+               "lens is centred on the head."),
+    Param("cam_calib_quality", 0, "Geometry", "Calibration quality (0-100, set by the calibration)", 0, 100, 1, "int",
+          hint="Score of the last smart calibration: 100 = many head poses, sub-pixel fit, the tape's width right "
+               "in every view. Below 50 the calibration is refused. 0 = never run."),
+    Param("calib_watch", True, "Geometry", "Check the calibration while driving (tape width)", kind="bool",
+          hint="A few times per second, when a straight piece of tape is clearly in view, its width is measured "
+               "with the calibrated geometry. If it stays far from the real tape width the console says "
+               "'calibration looks wrong' (camera knocked or remounted) and the width test stops rejecting the "
+               "tape. About 1 ms per frame on average."),
+    Param("calib_auto_refine", False, "Geometry", "Correct small calibration drift from the tape (slowly)", kind="bool",
+          hint="When the self-check sees a steady drift, nudge the camera angle and height (at most 0.5 deg and "
+               "2 mm every few seconds, at most 6 deg in total) so that the tape measures its real width again. "
+               "Off by default: prefer 'Recalibrate (camera remounted)'."),
+    Param("auto_view", True, "Camera", "Auto view: choose the line view from the geometry", kind="bool",
+          hint="The default line view (pan, tilt) is computed instead of saved by hand: the steepest view that "
+               "still sees far enough for the cruise speed (reaction + braking distance), with no walls in the "
+               "picture and the smallest blind zone. Recomputed when the autopilot starts and by the 'Auto view' "
+               "button; with the active camera on, it also follows the speed while driving. Needs a calibrated camera."),
+    Param("view_look_min_cm", 45, "Camera", "Auto view: see at least this far ahead (cm)", 20, 100, 1, "int",
+          hint="Even when slow the camera keeps this much floor in view: enough tape to measure its direction and "
+               "to see a bend coming."),
+    Param("view_far_limit_cm", 150, "Camera", "Auto view: the floor ends about here (cm)", 60, 400, 5, "int",
+          hint="Beyond this distance the picture is taken to be walls, furniture and window reflections: the top "
+               "of the picture is kept below it. The perception's own floor-limit estimate replaces it when known."),
+    Param("view_max_pitch_deg", 80, "Camera", "Auto view: never look down more than (deg)", 30, 88, 1, "int",
+          hint="Beyond this angle the camera sees the car itself or its own bracket (printed head option B: about "
+               "50 deg, 39 with the Wide lens). Set by 'Head hardware'."),
+    Param("view_react_s", 0.35, "Camera", "Auto view: reaction time (s)", 0.1, 1.0, 0.05,
+          hint="Time between something appearing in the picture and the car acting on it (camera, vision, "
+               "control, motors). With the braking deceleration it gives the distance the car must see ahead."),
+    Param("view_min_tape_px", 12, "Camera", "Auto view: tape at least this wide in the picture (px)", 4, 60, 1, "int",
+          hint="At the look-ahead distance the tape should still be this many pixels wide (of 640) to be measured "
+               "reliably; the explanation warns when it is not."),
+    # === [G] end ===
     # --- autopilot (path follower) ----------------------------------------
     Param("car_speed_mps", 0.5, "Autopilot", "Car speed at 100% power (m/s)", 0.1, 2.0, 0.05,
           hint="Measure: drive 1 m at 100% and time it. It sets sideways-acceleration limits and the latency compensation."),
@@ -194,11 +261,39 @@ PARAMS = [
                "cruise and bends, earlier braking, stricter about what counts as the line, shorter driving on memory. "
                "Towards 0: faster (up to 1.3 x the cruise speed) and more trusting. See README for the full table."),
     # === [C1] end ===
+    # === [T] smart tracking (round 4): speed modes, line hypotheses, lost-line recovery, sharp turns ===
+    Param("drive_profile", "normal", "Autopilot", "Speed mode", kind="choice", choices=("guide", "normal", "race"),
+          hint="guide = guiding a person on foot: the recommended walking pace below, gentle acceleration and braking, smooth stops. normal = Autopilot cruise with the Safety / speed knob. race = as fast as the physics allows (bends, braking distance, what the camera sees, detection confidence); the Safety / speed knob still scales it."),
+    Param("guide_speed_mps", 0.35, "Autopilot", "Guide mode: walking pace (m/s)", 0.10, 0.80, 0.01,
+          hint="Top speed in guide mode. Recommended 0.30-0.50 m/s for a person walking slowly behind the car (0.35 by default). Needs a correct 'Car speed at 100% power'."),
+    Param("speed_override_mps", 0.0, "Autopilot", "Speed override (m/s, 0 = off)", 0.0, 2.0, 0.01,
+          hint="Your own top speed, in any speed mode: replaces the mode's cruise speed (0 = use the mode's speed). The bends, the braking distance and the obstacles still slow the car down."),
+    Param("track_smart", True, "Autopilot", "Smart route memory (competing line hypotheses)", kind="bool",
+          hint="When a detection suddenly disagrees with the remembered route (a reflection? a real turn?), the car keeps both as hypotheses, gathers evidence over the next frames (does it stay put on the floor while the car moves, is it seen again, what the detector says about it), slows down and looks at it, and switches only when the new one clearly wins. Off = the earlier counter rule (4 rejected frames)."),
+    Param("recover_enabled", True, "Autopilot", "Lost line: stop, look and recover", kind="bool",
+          hint="When the line is lost the car stops smoothly instead of creeping blind. If it remembers the line turning to one side, it looks there with the head, steers there, may reverse a few cm (after a beep) and rejoins slowly. With no memory it stops, scans left and right, and waits with an alert. Off = the earlier behaviour (creep and search, then autopilot off)."),
+    Param("recover_reverse_cm", 8, "Autopilot", "Lost line: reverse at most (cm)", 0, 15, 1, "int",
+          hint="How far the car may back up to find the line again, once per loss, slowly and after a beep. Keep it small: the car has no rear sensor and a person may walk behind it. 0 = never reverse."),
+    Param("recover_arc_cm", 30, "Autopilot", "Lost line: arc towards it at most (cm)", 0, 60, 1, "int",
+          hint="When the car remembers which way the line went and looking (and the small reverse) did not find it, it creeps forward on an arc towards where the line should be, the head looking there, for at most this distance, and stops as soon as the line is seen or an obstacle is near. 0 = never: it waits with an alert instead."),
+    Param("recover_wait_s", 15, "Autopilot", "Lost line: wait with an alert for (s)", 2, 120, 1, "int",
+          hint="After the search the car stays stopped, beeps and keeps looking for this long; it drives on by itself if the line is seen again where the route says, otherwise the autopilot switches off."),
+    Param("recover_head", True, "Autopilot", "Tracking may turn the camera head", kind="bool",
+          hint="Lets the tracking ask the head to look towards an ambiguous line, into the exit of a sharp corner, and around when the line is lost (head requests; the gaze controller obeys them when it is on). Needs the calibrated camera geometry."),
+    Param("torque_vector", 1.0, "Autopilot", "Rear-wheel torque vectoring (servo mode)", 0.0, 2.0, 0.05,
+          hint="Autopilot only (manual driving keeps equal wheel speeds). In a bend the inner rear wheel must turn slower than the outer one. 1 = exactly the difference the bend needs (an electronic differential: the two motors no longer push the car straight on, less understeer). Above 1 = the wheels help the turn (tighter). 0 = same power on both wheels (as before)."),
+    Param("corner_mode", "auto", "Autopilot", "Sharp corners", kind="choice", choices=("auto", "slow", "off"),
+          hint="What to do at a corner tighter than the car can turn (about 24 cm at the rear wheels). auto = creep, look into the exit with the head, then full steering lock started at the best place (arc fitted on the remembered line) with extra torque vectoring. slow = only creep and look. off = as before."),
+    Param("corner_vector", 0.6, "Autopilot", "Sharp corners: extra torque vectoring", 0.0, 1.0, 0.05,
+          hint="During a sharp-corner manoeuvre the inner rear wheel is slowed further (1 = stopped: the car pivots around it). Makes the turn tighter than the steering lock alone. 0 = steering lock only."),
+    Param("axle_yaw_share", 0.3, "Autopilot", "How much the rear wheels turn the car (0-1)", 0.0, 0.8, 0.05,
+          hint="When the rear wheels are driven with a bigger speed difference than the bend needs, this share of the extra difference turns the car (the rest is tyre slip). Used by the dead reckoning and the corner planning. Tune it so that a full-lock corner with extra vectoring ends up where the Path planner card says."),
+    # === [T] end ===
     # --- obstacles: distance sensor ("radar") + camera -----------------------
     Param("sonic_enabled", True, "Obstacles", "Use the distance sensor (ultrasonic)", kind="bool",
           hint="The kit's ultrasonic module, read through the shield. Without a sensor fitted it simply never reports anything."),
-    Param("sonic_mount", "head", "Obstacles", "Where the sensor is mounted", kind="choice", choices=("head", "fixed"),
-          hint="head = on the camera's pan-tilt head (Freenove kit): when the camera looks down at the line the sensor sees the floor beyond a short distance, and the car takes that into account. fixed = on the chassis, looking straight ahead."),
+    Param("sonic_mount", "head", "Obstacles", "Where the sensor is mounted", kind="choice", choices=("head", "pan", "fixed"),
+          hint="head = on the camera's pan-tilt head, tilting with the camera (Freenove kit, printed head option A): when the camera looks down at the line the sensor sees the floor beyond a short distance, and the car raises the head to check. pan = on the pan stage only (printed head option B): it turns left / right with the camera but always looks horizontally, so no head raise is needed and it can sweep like a radar. fixed = on the chassis, looking straight ahead."),
     Param("sonic_height_cm", 10.0, "Obstacles", "Sensor height above the floor (cm)", 2, 30, 0.5),
     Param("obstacle_camera", True, "Obstacles", "Look for obstacles with the camera too", kind="bool",
           hint="Cardboard boxes (or the colour learned with tools/obstacle_colour.py). Sees further than the sensor; the sensor confirms."),
@@ -227,6 +322,12 @@ PARAMS = [
     Param("session_min_free_mb", 300, "Sessions", "Keep this much SD card free (MB)", 100, 4000, 50, "int",
           hint="Videos stop when the SD card has less free space than this (the data continue until 60 MB)."),
     # === [D] end ===
+    # === [R] replay & richer session recording: new Params go below this line ===
+    Param("session_detector_log", True, "Sessions", "Record what the detector saw (detector.jsonl)", kind="bool",
+          hint="For every camera frame: the candidate lines with their scores, the chosen line, its alternatives and "
+               "evidence, the camera pose, exposure / gain, blur and the vision time (~20 kB/s). Answers 'why did it "
+               "follow that?' afterwards; tools/replay.py re-runs a newer detector on the same frames."),
+    # === [R] end ===
     # --- camera servos ---------------------------------------------------
     Param("cam_pan_min", 20, "Camera", "Pan min (deg)", 0, 90, 1, "int"),
     Param("cam_pan_max", 160, "Camera", "Pan max (deg)", 90, 180, 1, "int"),
@@ -272,6 +373,13 @@ PARAMS = [
           hint="YUYV is right for the group's USB camera. If colours look wrong (green / magenta) try UYVY, or grey-auto for a black and white picture that is always correct."),
     Param("cam_ev", -1.0, "Camera", "Exposure compensation (EV)", -3, 2, 0.25,
           hint="Darker image = fewer burnt-out reflections. Applied live on the Pi camera."),
+    # === [P] motion blur: exposure (round 4) ===
+    Param("cam_exposure", "normal", "Camera", "Exposure against motion blur", kind="choice",
+          choices=("normal", "short", "sport"),
+          hint="At speed the tape was smeared over 15-30 pixels (long automatic exposure indoors). normal = the camera decides (as before). short = automatic exposure that prefers short times and more gain (less blur, a little noise): try this first. sport = exposure time fixed to the value below, gain automatic (race; the picture gets darker in a dim room). Pi camera only, applied live. NOT yet tried on the car: check the picture after switching."),
+    Param("cam_exposure_max_ms", 5.0, "Camera", "Sport mode: exposure time (ms)", 0.5, 33, 0.5,
+          hint="3 pixels of blur on the floor 20 cm ahead allow about 5 ms at 0.5 m/s and 2.5 ms at 1 m/s (camera 9 cm high). The perception measures the blur of every frame (TrackResult.blur, 0 = sharp .. 1)."),
+    # === [P] end ===
     Param("lens_position", 5.0, "Camera", "Focus (dioptres, 0 = far)", 0, 10, 0.5,
           hint="Camera Module 3 only. 5 = sharp at about 20 cm. Applied at start-up."),
 ]
@@ -280,7 +388,7 @@ SPEC = {p.key: p for p in PARAMS}
 
 # Settings are saved with every key, so a new default would never reach a car that already saved the old one.
 # When a default changes meaning, add its key here: it is dropped from files saved by an older version.
-CONFIG_VERSION = 5
+CONFIG_VERSION = 6
 MIGRATIONS = {
     4: ("cam_center_pan", "cam_center_tilt"),               # camera rest position is the servos' own 90/90 again
     2: ("vision_mode", "steer_slew", "gain_speed_comp"),   # tape detector became the default; steering rework
@@ -350,6 +458,9 @@ class Config:
             # The geometry now follows the head (pitch = cam_pitch_deg at cam_calib_tilt, + gain x tilt change).
             # An uncalibrated car's 20 deg default describes the LINE VIEW (tilt 120), as before: forget the old 90.
             data.pop("cam_calib_tilt", None)
+        if saved_version < 6 and float(data.get("tape_width_cm", 3.0)) == 5.0:
+            # 5 cm was the old default, never measured: the team's tape is 3 cm (18 Nov 2026).
+            data.pop("tape_width_cm", None)
         for k, v in data.items():
             if k in SPEC:
                 self._v[k] = _coerce(SPEC[k], v)

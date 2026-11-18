@@ -99,13 +99,32 @@ over Bluetooth in Windows (hold **Share + PS** until the light bar flashes), the
 2. **Steering**: the servo turns the front wheels. Press `D` with the car on blocks: the wheels must turn to the right. If they turn left, tick *Reverse steering*; adjust *Straight-ahead trim* until they point dead straight at rest, and *Max steering angle* to the real lock. Then drive slowly: `W` + `D` must curve right. **Hold `X`** (✕ on the PS4 pad) for differential steering on top of the servo: the two wheels also run at different speeds, for a tight turn, or a spin on the spot when stopped, like a handbrake turn in a game. Release it and you are back to servo steering. If you ever need steering with wheel speeds only (no servo), set *Steering method* to *differential*.
 3. **Straight-line balance**: drive straight at moderate speed. If the car drifts right, move *Straight-line balance* to the right (+); if it drifts left, to the left. Motors are never identical, and the autopilot works much better once a straight line is straight.
 4. **Camera directions**: move the pad. If up/left is mirrored, tick *Reverse pan* / *Reverse tilt*.
-5. **Line view**: tilt the camera down until it sees the floor in front of the car (about 15-70 cm ahead, no horizon), then press *Save as Line view*.
-6. **Camera geometry** (guided, about 5 minutes), needed because the detector measures in centimetres, and because the
-   head moves (Centre / Line view, the pad, the automatic gaze): the car must know how the servos turn the camera so that
-   distances stay right whatever the head does (`pi/car/calibration.py`, `pi/car/camera_pose.py`). Press **Calibrate camera**
-   in the vision card. The window has a live camera (with the distance lines, the orange D1 / D2 lines and, in green, the
-   tape strips it finds) and small head buttons. The car never drives during the calibration; each step can be skipped
-   (the default stays) or run again:
+5. **Line view**: after the camera calibration (next point) press **Auto view** in the camera card: the car computes
+   the best line view itself and explains it in numbers (see *Smart camera* below). By hand: tilt the camera down until
+   it sees the floor in front of the car (no horizon), then press *Save as Line view* (and switch *Auto view* off in Tuning, Camera).
+6. **Camera geometry: Smart calibration** (automatic, about 30 seconds). The detector measures in centimetres and the
+   head moves, so the car must know its camera (angle, roll, lens height, field of view) and its head (how the two
+   servos turn it, its lever arms). It measures all of it by itself from the **tape**:
+   1. Put the car on a **straight, flat piece of tape** (60 cm or more of straight tape ahead), pointing **exactly
+      along it**, tape under the middle of the car. This defines "straight ahead".
+   2. Press **Calibrate camera**, check in the live picture that the tape is visible, type the **tape width**
+      (measure it: 5.0 or 4.8 cm matters). Optional: the lens height measured with a ruler (a cross-check), or tick
+      *Printed target on the floor* after laying the chessboard of `pi/tools/calib_target.py` flat beside the tape.
+   3. Press **Start** and do not touch the car. It finds the tape, moves the head to about 15 positions, reads the
+      tape's two edges in each picture (drawn in colour on the live view), fits everything by least squares,
+      measures the servo lag, sets the Auto view and measures the tape once more.
+   4. Read the result: a **quality score** (0-100; below 50 nothing is saved) and a list of checks, each with what
+      to fix when it fails (tape not straight, wrong tape width, camera crooked, servo not turning ...), and the
+      values before -> after with their uncertainty.
+
+   **Recalibrate (camera remounted)**: the camera is held on its bracket by a pin. When it was taken off and put
+   back (or knocked), press **Recalibrate** with the car on a straight tape: about 10 seconds, only how the camera
+   sits on the bracket (angle, roll, yaw, lens height) is measured again; the servo model is kept.
+   While driving, the car keeps checking the tape's width on straight pieces (**self-check**): if it stays wrong,
+   a chip says *calibration looks wrong* and the tape is no longer rejected for its width until you recalibrate.
+
+   *Manual steps* (third tab of the window) is the older procedure with two strips at measured distances; each step
+   can be skipped (the default stays) or run again:
    1. *Lens height*: head at Line view, measure floor -> middle of the lens, **Save** (optionally the head's lever arms).
    2. *Tilt + view*: two tape strips across the floor at D1 ~ 30 cm and D2 ~ 60 cm from the point under the lens,
       **Run**: the head turns straight ahead, the car finds the strips and solves tilt + field of view (or click them).
@@ -146,6 +165,52 @@ Simulated comparison (servo steering, tape detector, `tests/sim_world.py`, befor
 | bend of radius 30 cm | line lost | followed (max 5 cm off) |
 | sharp 90 degree corner | line lost | followed (max 7.5 cm off: the car's turning circle) |
 | bend of radius 30 cm at 0.72 m/s | line lost (15 cm off) | brakes before it, max 3.8 cm off |
+
+### Smart camera (round 4, November 2026)
+
+What the first real tests showed: the saved geometry was wrong by a factor 2 (the 5 cm tape measured 9-19 cm, so the
+tape detector rejected it), and the hand-made line view looked at walls and windows. Since then:
+
+* **Head chain** (`pi/car/camera_pose.py`): chassis -> pan servo (vertical axis) -> tilt servo (horizontal axis, *Tilt
+  axis in front of the pan axis*) -> bracket -> lens (*Lens in front of / above the tilt axis*, *Lens to the right of
+  the pan axis*) -> camera with its small **mount angles** (*Camera roll / yaw on its bracket*, the pitch offset is
+  in *Camera angle below horizontal*). The servo model (gains, straight-ahead pan, arms, lag) is fixed once measured;
+  only the mount changes when the camera is remounted. The printed head (`hardware/head_mount`) only needs its arm
+  lengths typed in Tuning, Geometry - or nothing: the calibration fits them too.
+* **Calibration from the tape** (`pi/car/tapecal.py`, `pi/car/calibration.py`): the two edges of a straight tape meet
+  on the horizon (-> camera angle), the tape's width in pixels grows with the distance below the horizon at the rate
+  `W cos(pitch) / H` (-> lens height from the known width `W`), and the head's own motion ties ~15 views together
+  (-> servo gains with their signs, roll, field of view, lever arms). Simulation: gains to 1 %, angles to 0.3 deg,
+  height to 1 mm, field of view to 0.6 deg; with real, wrinkled tape expect 2-3x that (the dialog shows +- values).
+* **Self-check** (`pi/car/calib_watch.py`, *Check the calibration while driving*): tape width on confident straight
+  frames; *Correct small calibration drift from the tape* (off by default) nudges angle and height slowly.
+* **Auto view** (`pi/car/viewpoint.py`, *Auto view* in Tuning, Camera): looking steeper is better for everything (no
+  walls, smaller blind zone, bigger tape, fewer reflections) except seeing far, and how far the car must see follows
+  from its speed: `look = 1.25 x (reaction time x speed + speed^2 / (2 x braking)) + 15 cm`, at least *see at least
+  this far ahead*. So the car takes the **steepest view whose top still reaches that distance**, keeps the top of the
+  picture below *the floor ends about here* (or the perception's own floor limit), and reports blind zone, far edge,
+  tape size in pixels and the speed the view is good for. Example for the team's car (lens 9.3 cm, 52 deg lens):
+  0.17 m/s -> camera 29 deg down, floor seen from 8 to 60 cm, tape 75 px wide at the 45 cm look-ahead; 0.5 m/s -> 26 deg,
+  9 to 93 cm; 0.8 m/s -> 24 deg, 10 to 141 cm (limited by the floor limit: "good up to 0.69 m/s"). The team's hand-made
+  view (tilt 62, 23 deg down) had the top of the picture 1.9 m away: walls and windows.
+  With *Autopilot moves the camera* on, the tilt follows the speed while driving (slowly, with a dead band).
+* **Head hardware** (Tuning, Geometry): `freenove` (the kit's head, as today), `printed_A`, `printed_B` (the printed
+  head of `hardware/head_mount`, sensor on the tilt bracket / on the pan stage). Switching fills the lever arms, the
+  lens height, the sensor mount and height and the steepest useful view (option B: 50 deg, beyond it the bracket is in
+  the picture), and asks for a new Smart calibration (which also finds the tilt servo's direction on the new head).
+* **Head requests**: the recovery logic may ask the gaze for a direction (`core.head_request`); see `pi/car/gaze.py`.
+* **Distance sensor mounts** (*Where the sensor is mounted*): `head` (tilts with the camera: the head is raised to
+  check a camera-only obstacle), `pan` (printed head option B: turns with the camera but stays horizontal - no head
+  raise, echoes count as "on the path" within 20 cm of the car's axis, and a waiting car sweeps the head once like a
+  radar to see how wide the obstacle is), `fixed`.
+* Tools: `pi/tools/calib_target.py` (printable A4 chessboard, PNG + PDF), `pi/tools/calib_from_video.py <session>`
+  (what a recorded run says about the camera: pitch and lens height from a straight tape).
+* **What the first real videos say** (session 104144 starts on a straight tape; `calib_from_video.py`): the camera
+  looked about **34 deg down** at tilt 73 (the saved calibration said 23), from **9.3 cm** (the team's ruler: 9.0),
+  with a field of view of about **52 deg**: the Camera Module 3 is a 16:9 sensor (66 deg wide), and a 640 x 480
+  picture keeps only its middle 4:3 part. One view cannot separate the field of view from the angle; the 52 deg is
+  the one that agrees with the ruler. With that geometry the 5 cm tape measures 5.0 cm (+-0.35) in every frame,
+  against 8.5-9.3 cm with the saved one. That camera saw the floor only from 7 to 37 cm ahead.
 
 ### Tuning the autopilot
 
@@ -261,6 +326,38 @@ All tracks, per model and safety level (105 runs, every one finished correctly):
 Reading it: **hybrid** is the default because it has the smallest worst-case error and the shortest total time; it is the most precise in S-bends, glare and next to a distractor line, and as good as pursuit in the sharp corners (where it hands over to pursuit; the slow cautious model is a little closer there). **pursuit** is a close second and stays the most precise at high speed (*fast*); **stanley** is the most precise on straights with holes but weaves at high speed; the standalone **predictive** cuts sharp corners the most; **cautious** is ~40 % slower and never fails. The safety knob lowers the speed of every model monotonically (cautious always runs at 80 % or more); in the simulator the errors change little with it, the real gain is on the real floor (stricter acceptance of detections, shorter driving on memory). Cost per 20 ms tick on the dev PC: hybrid 2.4 ms mean / 4.4 ms on re-plan ticks, predictive 2.1 / 4.0, pursuit 0.9, stanley and cautious 0.7 (Pi 4: about 3x).
 
 Settings are saved automatically to `pi/car_config.json` (not committed: it is specific to your car).
+
+### Perception on the real floor (round 4, after the first runs of the car)
+
+The first real runs (silver wrinkled duct tape, camera 9 cm above a glossy floor, 55-65 % power) showed three things:
+the tape detector found the tape but threw it away ("a 12-19 cm band is not the 5 cm tape": the calibration was wrong
+by 2-3x), the simple detector followed window reflections and a white wall, and the picture was smeared by motion blur.
+What the perception does about it (`pi/car/tape_detector.py`, `floor_model.py`, `ground_motion.py`, `perception.py`):
+
+* **Width is evidence, not a veto.** While the calibration wizard has not run, a strong band is followed whatever its
+  metric width; `evidence.width_ok` / `width_m` report the disagreement (and `vanish_px`, where the borders of a
+  straight tape meet = a point of the horizon), so the calibration can correct itself. Once calibrated, the check is
+  strict again.
+* **Reflections and walls are rejected by shape, not width**: is the band really brighter than what surrounds it
+  (`step`), does it have a flat top like an object or is it a soft bump (`flat`), is it burnt out without a crisp
+  border, does it live on the wall/floor edge. Motion blur softens the tape too: only a band that continues the tape
+  of the last frames gets the benefit of the doubt, in proportion to the measured blur.
+* **Where the floor ends** (`TrackResult.floor_limit_v`) is estimated every frame from the camera angle AND the picture
+  (a long straight edge across most of the width whose top differs from the floor in front of the car; clutter above a
+  calm floor), remembered relative to the head angle. Above it nothing can be the line - in the simple detector too.
+  The camera angle alone is never trusted: if the picture looks like floor right to the top, nothing is cut.
+* **"A line that starts at the top"** (not reaching the car's end of the picture, not the line being followed) is only
+  a hypothesis: it goes to `TrackResult.alternatives` (up to 3 other plausible lines, car frame) with the reason.
+* **Does it move like the floor?** (`evidence.ground_motion`, 1 = yes, 0 = it stayed put while the car moved = a
+  reflection, None = cannot tell.) Needs the measured speed (visual odometry) to change the decision.
+* **Blur** (`TrackResult.blur`, 0..1) and the Camera setting *Exposure against motion blur* (normal / short / sport,
+  default normal: not yet tried on the car).
+
+Measured on the six recorded runs with the car's own (wrong) settings, against the hand labels
+(`python tools/replay.py --all --detector tape`): tape found in 97 % of the frames where it is clearly visible (was
+55 %), precision 0.97 (the rest: path beside the tape on a few heavily blurred frames), no line on a reflection,
+window or wall (15 with the width check simply switched off), centre error 11 px (was 16-18), 20-25 ms per frame on
+the dev PC.
 ## Recorded runs (sessions)
 
 Each time the autopilot engages, the car records the run in `pi/recordings/sessions/<date-time>_<model>_s<safety>/`
@@ -268,11 +365,16 @@ until the autopilot stops (by you, end of the line, line lost, emergency stop or
 
 | File | What |
 |---|---|
-| `meta.json` | start time, every setting, model, safety, software versions |
-| `telemetry.jsonl` | ~20 lines per second: state, speed, steering, wheels, the plan (target, speed, what limits it, delay), the detection (found, confidence, offset, angle, line length, holes, clutter, glare, camera angles), camera head, obstacle, odometry and gaze when present |
-| `events.jsonl` | engaged, state changes (follow, search ...), obstacles, line lost, marks (`N` key or *Mark moment*), end |
-| `raw.mp4`, `overlay.mp4` | the camera, and the Tracking view with a HUD (time, state, model, speed, steering, speed limit), 10 fps |
-| `summary.json` | duration, how it ended, mean / max speed, mean / max offset, time searching, steering reversals, frames dropped |
+| `meta.json` | start time, every setting and those that differ from the defaults, the camera calibration state, model, safety, software versions (git commit), `state` recording / finished / unfinished |
+| `telemetry.jsonl` | ~20 lines per second: state, speed, steering, wheels, the plan (target, speed, what limits it, delay), the detection (found, confidence, offset, angle, line length, holes, clutter, glare, camera angles), camera head, obstacle, odometry and gaze when present, control-loop timing (`loop`: longest gap between ticks, longest tick) |
+| `detector.jsonl` | one line per camera frame: the candidate lines with their scores and key features, the chosen line (pixels and floor path), alternatives / evidence / floor limit / blur when the detector gives them, camera pose, exposure / gain / light level, vision time (*Record what the detector saw*, on by default) |
+| `system.jsonl` | every 2 s: CPU temperature, throttling / under-voltage, load, memory, recorder queues and drops |
+| `events.jsonl` | engaged, state changes (follow, search ...), obstacles, line lost, marks (`N` key or *Mark moment*), Pi throttling, end |
+| `raw.avi`, `overlay.avi` | the camera, and the Tracking view with a HUD (time, state, model, speed, steering, speed limit), 10 fps (MPEG-4 in AVI: still readable after a crash; runs before 18 Nov: `.mp4`) |
+| `summary.json` | duration, how it ended, mean / max speed, mean / max offset, time searching, steering reversals, frames dropped, Pi health (max CPU temperature, throttling, longest loop gap, slowest vision frame) |
+
+A run cut by a crash, a kill or a power cut keeps what was recorded until then (files are flushed several times a
+second and synced every 2 s); the next start of the car marks it *unfinished* and rebuilds its summary.
 
 The recording never slows the driving: the control loop and the vision only hand frames to a background writer, and
 frames are dropped (and counted) when the SD card is too slow. Videos stop when less than 300 MB are free, and only
@@ -286,19 +388,38 @@ python pi/tools/session_report.py sessions-20261120-101500.zip      # -> session
 The report has plots against time (speed and planned speed, steering, line offset, confidence / clutter / glare, state),
 pictures of the key moments (start, each time the line was lost, obstacles, marks, end), the events, and the settings
 that differ from the defaults. With several runs, `index.html` compares them (model, safety, speed, offset).
+Runs recorded since 18 Nov also show what the detector saw (candidates, scores, margin, alternatives, evidence, blur,
+exposure), the Pi's health and loop timing, the calibration state, and how to replay the run.
 
-## Test protocol (what to record and send back)
+To re-run a recorded run through the CURRENT detector (and see what a model would have commanded), see
+`pi/tools/replay.py` (below, in pi/tools/README.md): same frames, same settings, same head pose, measured against the
+hand labels of the real test data (`pi/tests/data/real/`).
 
-Run these on the real track after updating the car. Every autopilot run is recorded automatically.
+## Test protocol v2 (what to do and send back, round 4)
 
-1. **Calibrate** (Calibrate camera, all 7 steps, ~10 min). Without it, gaze and distances are wrong as soon as the head moves.
-2. **Start-up**: wheels on the floor, manual speed 20 %, press `W` once: the car must start (kick) and then roll slowly.
-   If it stalls, raise *Min. motor power*; if it lurches too much, lower *Start kick power*.
-3. **Same track, every model** at safety 50 % (Drive card): hybrid, pursuit, predictive, stanley, cautious. Gaze off.
-4. **Safety knob**: the best model at 20 / 50 / 80 %.
-5. **Gaze**: the best model with *Autopilot moves the camera* on, then with a lot of light / reflections.
-6. In each run, press `N` when something goes wrong (marks the moment).
-7. Sessions card → **Download last 5** (repeat) and send us the zips; `pi/tools/session_report.py` makes the report.
+Every autopilot run is recorded automatically (Sessions card). Before the runs:
+
+1. **Update the car** with this version and restart the console. In the server log, find the line
+   `camera: <model> ... crop ... -> horizontal field of view NN deg` and send it to us. The first tests used a cropped
+   (zoomed-in) picture of ~22 deg; the camera now uses the whole sensor (Tuning > Camera > *use the whole sensor*).
+2. **Measure with a ruler**: the tape width on the track (3 cm?) and the height from the floor to the **centre of the
+   lens** with the head in its line-following position (8 cm?).
+3. **Calibrate camera > Smart calibration**: car on at least 60 cm of straight tape, pointing along it; type the tape
+   width and the lens height; press Start (~25 s; the car moves its head by itself). Send back the quality score, the
+   pass/fail checks and the values shown. If it says the ruler and the tape disagree, re-measure. If you take the
+   camera off and put it back (it is held by a pin): **Recalibrate (camera remounted)** (< 30 s).
+4. Press **Auto view**: the head chooses its line-following view (no walls, small blind zone, far enough for the
+   speed). Note the numbers it explains.
+5. **Start-up**: wheels on the floor, manual speed 20 %, press `W` once: the car must start (kick) and roll slowly.
+6. **Runs** (at least 3 each, from the same start point, with the tape detector, Tuning > Vision = `tape`):
+   * mode **Guide** (walking pace), model **hybrid**;
+   * mode **Normal**, safety 50 %, models **hybrid** then **pursuit**;
+   * a sharp corner and a hole in the tape; one run where you take the line away (lift the car / cover the camera)
+     to see the lost-line recovery (it may reverse up to 8 cm after a beep);
+   * mode **Race** on a free track (nobody near the car);
+   * then *Autopilot moves the camera* on (gaze), same runs in Normal.
+7. In each run, press `N` when something goes wrong (marks the moment).
+8. Sessions card > **Download last 5** (repeat until all are saved) and send us the zips.
 
 ## Controls
 

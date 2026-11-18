@@ -10,6 +10,7 @@ const END = {
   end_of_line: ["end of line", "ok"], user: ["stopped by you", ""], line_lost: ["line lost", "bad"],
   estop: ["emergency stop", "bad"], link_lost: ["link lost", "warn"], shutdown: ["server stopped", "warn"],
   other: ["switched off", ""], recording: ["recording", "rec"], incomplete: ["not finished", "warn"],
+  unfinished: ["not finished (crash / power cut?)", "warn"],   // [R] recovered by the recorder at the next start
 };
 let lastFinished = null, lastActive = null, loading = false;
 

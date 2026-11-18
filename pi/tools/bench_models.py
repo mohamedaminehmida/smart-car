@@ -10,6 +10,13 @@ point (front axle), the mean speed, the time to the end, and the pilot's CPU tim
     python tools/bench_models.py --quick                  # bird's-eye detector, safety 50: ~1 minute
     python tools/bench_models.py --models hybrid,pursuit --tracks corner_r03 --safety 50 --video videos/
     python tools/bench_models.py --json results.json      # also save the numbers
+    python tools/bench_models.py --baseline               # [T] the same without the smart tracking layer (before / after)
+    python tools/bench_models.py --fast                   # [T] geometric detector, no picture: seconds instead of minutes
+    python tools/bench_models.py --race                   # [T] lap times on a closed circuit: normal vs race mode
+
+Since round 4 ([T]) the runs go through `sim_world.run_tracked`: the head obeys the tracking layer's requests, the
+car may reverse a few cm when the line is lost, and the rear wheels are mixed by `drive.vector_torque`. The sharp
+tracks (corner_r02, hairpin_r03, zigzag_120) were added for the sharp-corner manoeuvre.
 
 --video DIR writes one mp4 per run: the camera image with the detected tape (green) and the line the model expects
 (yellow: seen / remembered, orange: predicted), and a top view (true tape grey, the car's track blue, the map's
@@ -54,7 +61,15 @@ def tracks():
         "distractor": dict(path=s3, start=W.aligned_start(s3), seconds=45.0, render_fn=W.with_distractor(0.15)),
         "fast": dict(path=s4, start=W.aligned_start(s4), seconds=20.0,
                      overrides={"car_speed_mps": 1.0, "auto_speed": 60}),
+        # [T] sharp turns: tighter than the car's 24 cm turning radius, a U-turn, a 120 degree corner
+        "corner_r02": dict(path=W.corner(radius=0.2), start=(0.0, 0.0, 0.0), seconds=40.0),
+        "hairpin_r03": dict(path=W.hairpin(0.3), start=(0.0, 0.0, 0.0), seconds=50.0),
+        "zigzag_120": dict(path=W.zigzag(((1.0, 0.0), (0.7, 120.0), (0.8, -60.0))), start=(0.0, 0.0, 0.0), seconds=40.0),
     }
+
+
+BASELINE = {"track_smart": False, "recover_enabled": False, "corner_mode": "off", "torque_vector": 0.0,
+            "recover_head": False}      # the autopilot as it was before the tracking layer ([T], round 4)
 
 
 # ---------------------------------------------------------------------------------------------------- video
@@ -154,10 +169,12 @@ class Video:
 
 # ---------------------------------------------------------------------------------------------------- one run
 def run_one(job):
-    track_name, model, safety, detector, video_dir = job
+    track_name, model, safety, detector, video_dir, baseline, fast = job
     spec = tracks()[track_name]
     overrides = {"vision_mode": detector, "steer_mode": "servo", "auto_safety": safety}
     overrides.update(spec.get("overrides", {}))
+    if baseline:
+        overrides.update(BASELINE)
     pilot = MODELS[model]()
     cpu = []
     video = None
@@ -172,8 +189,9 @@ def run_one(job):
 
     t0 = time.time()
     with tempfile.TemporaryDirectory() as tmp:
-        r = W.run(spec["path"], Path(tmp), start=spec["start"], seconds=spec["seconds"], overrides=overrides,
-                  glare=spec.get("glare", False), render_fn=spec.get("render_fn"), pilot=pilot, hook=hook)
+        r = W.run_tracked(spec["path"], Path(tmp), start=spec["start"], seconds=spec["seconds"], overrides=overrides,
+                          glare=spec.get("glare", False), render_fn=spec.get("render_fn"), pilot=pilot, hook=hook,
+                          fast=fast)
     if video is not None:
         video.close()
     done, total = W.progress(spec["path"], r["pose"])
@@ -184,7 +202,37 @@ def run_one(job):
             "max_cm": round(float(err.max()) * 100, 1), "rms_cm": round(float(np.sqrt((err ** 2).mean())) * 100, 1),
             "v_mean": round(float(r["speed"].mean()), 3) if len(r["speed"]) else 0.0,
             "time_s": round(r["end_time"], 1) if r["end_time"] is not None else None,
-            "cpu_ms": round(float(np.mean(cpu)), 2) if cpu else 0.0, "wall_s": round(time.time() - t0, 1)}
+            "cpu_ms": round(float(np.mean(cpu)), 2) if cpu else 0.0, "wall_s": round(time.time() - t0, 1),
+            "recoveries": pilot.tracking.recovery.count, "corners": pilot.tracking.corner.count,
+            "reversed_cm": round(r["reversed_m"] * 100, 1)}
+
+
+def race_one(job):
+    """[T] one lap of the closed circuit (sim_world.circuit) in a speed mode: lap time and how well it stayed on."""
+    mode, model, safety, detector, fast = job
+    path = W.circuit()
+    over = {"vision_mode": detector, "drive_profile": mode, "auto_safety": safety, "auto_model": model,
+            "car_speed_mps": 1.0}
+    t0 = time.time()
+    with tempfile.TemporaryDirectory() as tmp:
+        r = W.run_tracked(path, Path(tmp), seconds=90.0, overrides=over, pilot=MODELS[model](), lap=True, fast=fast)
+    err = np.abs(r["err"]) if len(r["err"]) else np.zeros(1)
+    return {"mode": mode, "model": model, "safety": safety,
+            "lap_s": None if r["lap_time"] is None else round(r["lap_time"], 1),
+            "state": r["states"][-1], "max_cm": round(float(err.max()) * 100, 1),
+            "rms_cm": round(float(np.sqrt((err ** 2).mean())) * 100, 1),
+            "v_mean": round(float(r["speed"].mean()), 2), "v_max": round(float(r["speed"].max()), 2),
+            "wall_s": round(time.time() - t0, 1)}
+
+
+def race_table(rows):
+    out = ["| mode | model | safety | lap (s) | max err (cm) | rms err (cm) | mean speed (m/s) | top speed (m/s) |",
+           "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        lap = r["lap_s"] if r["lap_s"] is not None else f"NO ({r['state']})"
+        out.append(f"| {r['mode']} | {r['model']} | {r['safety']} | {lap} | {r['max_cm']} | {r['rms_cm']} | "
+                   f"{r['v_mean']} | {r['v_max']} |")
+    return "\n".join(out)
 
 
 def table(rows):
@@ -221,6 +269,9 @@ def main(argv=None):
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--quick", action="store_true", help="bird's-eye detector, safety 50 only")
     ap.add_argument("--json", default=None, help="also save the results to this file")
+    ap.add_argument("--baseline", action="store_true", help="[T] without the smart tracking layer (as before round 4)")
+    ap.add_argument("--fast", action="store_true", help="[T] geometric detector instead of the rendered picture")
+    ap.add_argument("--race", action="store_true", help="[T] lap times on the closed circuit: guide / normal / race")
     a = ap.parse_args(argv)
     if a.quick:
         a.detector, a.safety = "birdseye", "50"
@@ -234,7 +285,23 @@ def main(argv=None):
             ap.error(f"unknown track {t} (choose from {', '.join(tracks())})")
     if a.video:
         Path(a.video).mkdir(parents=True, exist_ok=True)
-    jobs = [(t, m, int(s), a.detector, a.video) for t in names for s in a.safety.split(",") for m in models]
+    if a.race:
+        jobs = [(mode, m, s, a.detector, a.fast) for m in models
+                for mode, s in (("guide", 50), ("normal", 50), ("race", 100), ("race", 50), ("race", 0))]
+        if a.jobs > 1:
+            with Pool(a.jobs) as pool:
+                rows = pool.map(race_one, jobs)
+        else:
+            rows = [race_one(j) for j in jobs]
+        print("\nOne lap of the closed circuit (two straights, two half circles of 45 cm radius, a chicane), "
+              "car_speed_mps 1.0.\n")
+        print(race_table(rows))
+        if a.json:
+            with open(a.json, "w", encoding="utf-8") as f:
+                json.dump(rows, f, indent=1)
+        return rows
+    jobs = [(t, m, int(s), a.detector, a.video, a.baseline, a.fast) for t in names for s in a.safety.split(",")
+            for m in models]
     t0 = time.time()
     rows = []
     if a.jobs > 1 and len(jobs) > 1:

@@ -1,0 +1,231 @@
+{
+ "units": "mm",
+ "parts": {
+  "fit_test.stl": {
+   "what": "print this first",
+   "size_mm": [
+    62.0,
+    44.0,
+    6.6
+   ],
+   "volume_cm3": 6.35,
+   "mass_g": {
+    "PLA": 6.7,
+    "PETG": 6.9
+   }
+  },
+  "pan_yoke.stl": {
+   "what": "options A and B",
+   "size_mm": [
+    28.5,
+    55.6,
+    42.15
+   ],
+   "volume_cm3": 8.79,
+   "mass_g": {
+    "PLA": 9.3,
+    "PETG": 9.5
+   }
+  },
+  "A_tilt_cradle_cam_sonar.stl": {
+   "what": "option A",
+   "size_mm": [
+    51.4,
+    47.2,
+    29.5
+   ],
+   "volume_cm3": 5.49,
+   "mass_g": {
+    "PLA": 5.8,
+    "PETG": 5.9
+   }
+  },
+  "B_tilt_cradle_cam.stl": {
+   "what": "option B",
+   "size_mm": [
+    28.5,
+    35.6,
+    29.5
+   ],
+   "volume_cm3": 3.79,
+   "mass_g": {
+    "PLA": 4.0,
+    "PETG": 4.1
+   }
+  },
+  "B_sonar_bracket.stl": {
+   "what": "option B",
+   "size_mm": [
+    48.5,
+    50.0,
+    17.5
+   ],
+   "volume_cm3": 7.21,
+   "mass_g": {
+    "PLA": 7.6,
+    "PETG": 7.8
+   }
+  },
+  "mast_lens150.stl": {
+   "what": "mast, lens at 150 mm",
+   "size_mm": [
+    56.2,
+    42.0,
+    37.4
+   ],
+   "volume_cm3": 19.23,
+   "mass_g": {
+    "PLA": 20.3,
+    "PETG": 20.8
+   }
+  },
+  "mast_lens180.stl": {
+   "what": "mast, lens at 180 mm",
+   "size_mm": [
+    86.2,
+    42.0,
+    37.4
+   ],
+   "volume_cm3": 26.63,
+   "mass_g": {
+    "PLA": 28.1,
+    "PETG": 28.7
+   }
+  },
+  "mast_lens200.stl": {
+   "what": "mast, lens at 200 mm",
+   "size_mm": [
+    106.2,
+    42.0,
+    37.4
+   ],
+   "volume_cm3": 31.56,
+   "mass_g": {
+    "PLA": 33.3,
+    "PETG": 34.1
+   }
+  }
+ },
+ "params": {
+  "bed_x": 220.0,
+  "bed_y": 220.0,
+  "bed_z": 200.0,
+  "nozzle": 0.4,
+  "clearance": 0.2,
+  "wall": 2.4,
+  "lens_height": 180.0,
+  "plate_top_z": 50.0,
+  "servo_len": 22.8,
+  "servo_wid": 12.2,
+  "servo_tab_z": 15.9,
+  "servo_tab_span": 32.3,
+  "servo_tab_t": 2.5,
+  "servo_tab_holes": 27.8,
+  "servo_shaft_off": 5.5,
+  "servo_top_above_tab": 6.8,
+  "servo_turret_above_tab": 10.9,
+  "servo_turret_r": 5.9,
+  "servo_horn_top_above_tab": 15.4,
+  "servo_screw_pilot": 1.8,
+  "m2_clear": 2.3,
+  "horn_hub_d": 7.2,
+  "horn_tip_d": 4.2,
+  "horn_len": 16.5,
+  "horn_recess": 1.6,
+  "horn_slot_from": 4.5,
+  "horn_slot_to": 15.0,
+  "horn_slot_w": 2.3,
+  "horn_centre_d": 2.6,
+  "horn_centre_head_d": 5.4,
+  "base_hole_spacing": 29.0,
+  "base_hole_d": 3.4,
+  "base_hole_slot": 1.5,
+  "foot_t": 4.0,
+  "foot_half_w": 21.0,
+  "gusset_h": 26.0,
+  "col_inner_w": 14.0,
+  "col_nut_room": 3.6,
+  "seat_t": 4.0,
+  "col_open_h": 26.0,
+  "wire_exit_w": 11.0,
+  "wire_exit_h": 7.0,
+  "yoke_base_t": 4.0,
+  "cam_pan_arm": 10.0,
+  "tilt_axis_h": 26.0,
+  "cheek_t": 3.2,
+  "cheek_margin": 3.2,
+  "pivot_gap": 0.5,
+  "pivot_hole_d": 3.4,
+  "pivot_pilot_d": 2.8,
+  "pivot_screw_len": 8.0,
+  "rib_t": 1.8,
+  "cradle_inner_half": 13.5,
+  "arm_l_t": 3.6,
+  "arm_r_t": 5.0,
+  "arm_half_h": 7.0,
+  "plate_t": 2.4,
+  "plate_front_x": 10.0,
+  "plate_below": 12.0,
+  "plate_above": 16.5,
+  "cam_hole_dx": 21.0,
+  "cam_hole_dz": 12.5,
+  "cam_lens_above_lower_holes": 0.0,
+  "cam_board_w": 25.0,
+  "cam_board_h": 24.0,
+  "cam_board_below_lower_holes": 9.5,
+  "cam_window": 13.5,
+  "cam_boss_d": 5.0,
+  "cam_boss_h": 1.2,
+  "cam_fix": "pegs+screws",
+  "cam_peg_d": 1.9,
+  "cam_peg_len": 2.4,
+  "cam_pupil_above_board": 5.5,
+  "sonar_board_w": 45.0,
+  "sonar_board_h": 20.0,
+  "sonar_can_d": 16.0,
+  "sonar_can_spacing": 26.0,
+  "sonar_can_h": 12.0,
+  "sonar_hole_dx": 42.5,
+  "sonar_hole_dz": 17.0,
+  "sonar_screw_pilot": 1.3,
+  "sonar_can_clear": 0.25,
+  "sonar_xtal_w": 13.0,
+  "sonar_xtal_h": 6.0,
+  "sonar_rear_room": 3.5,
+  "sonar_plug_len": 22.0,
+  "module_top_z": 17.0,
+  "a_sonar_z": 27.0,
+  "a_plate_half_w": 23.6,
+  "b_sonar_drop": 40.0,
+  "b_sonar_board_rear_x": 21.0,
+  "b_plate_half_w": 25.0,
+  "b_tab_t": 4.0,
+  "b_tab_half_w": 13.0,
+  "b_tab_from_x": 7.5,
+  "b_screw_xy": [
+   12.5,
+   9.0
+  ],
+  "m3_clear": 3.3,
+  "mass_servo": 9.0,
+  "mass_camera": 4.0,
+  "mass_sonar": 8.7,
+  "mass_screws_head": 3.0,
+  "density": {
+   "PLA": 1.24,
+   "PETG": 1.27
+  },
+  "youngs_gpa": {
+   "PLA": 3.3,
+   "PETG": 2.0
+  },
+  "print_fill": 0.85,
+  "car_mass": 780.0,
+  "car_cg_h": 45.0,
+  "wheelbase": 170.0,
+  "track": 150.0,
+  "cg_from_rear_frac": 0.6,
+  "old_head_mass": 40.0,
+  "old_head_cg_h": 80.0
+ }
+}

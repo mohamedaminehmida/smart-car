@@ -24,7 +24,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
-from .camera_pose import servo_to_pose
+from .camera_pose import HEAD_PRESETS, head_angles, servo_to_pose
 
 BEAM_HALF_DEG = 8.0          # effective half-angle of the HC-SR04 beam for floor echoes
 MIN_CM, MAX_CM = 2.0, 300.0
@@ -67,22 +67,64 @@ class SonicSensor(threading.Thread):
         return now - self.last_echo < 2.0
 
 
+CORRIDOR_HALF_M = 0.20       # "pan" mount: an echo is on the car's path when it is this close to the car's axis
+
+
+def sonic_bearing_deg(cfg, pan_deg=None):
+    """Where the sensor points, in degrees right of the car's axis: 0 when fixed, the head's yaw otherwise."""
+    if cfg["sonic_mount"] == "fixed" or pan_deg is None:
+        return 0.0
+    return head_angles(cfg, pan_deg, float(cfg["cam_calib_tilt"]))[0]
+
+
+def _bracket_drop_cm(cfg, pitch_deg):
+    """How much lower than `sonic_height_cm` the sensor is when it tilts with the camera by pitch_deg (printed head
+    option A: its cans sit above and in front of the tilt axis; car/camera_pose.py HEAD_PRESETS)."""
+    try:
+        off = HEAD_PRESETS.get(cfg["head_hardware"], {}).get("sonic_on_bracket")
+    except (KeyError, TypeError):
+        off = None
+    if not off:
+        return 0.0
+    p = math.radians(pitch_deg)
+    return off["up"] * (1.0 - math.cos(p)) + off["fwd"] * math.sin(p)
+
+
 def sonic_coverage_m(cfg, tilt_deg=None, pan_deg=None):
-    """How far the sensor can see an obstacle before its beam reaches the floor (m), or 0 if it does not look
-    along the path. Head-mounted: it tilts and pans with the camera."""
+    """How far the sensor can see an obstacle ON THE CAR'S PATH (m), or 0 if it does not look along the path.
+
+    Mounts (Param `sonic_mount`):
+      "head"   on the tilt bracket with the camera (Freenove kit; printed head option A): it tilts and pans with
+               the camera, so its beam reaches the floor at height / sin(pitch + half-beam): only shorter echoes
+               are obstacles. The car raises the head to check a camera-only obstacle (core._watch_obstacles).
+      "pan"    on the pan stage only (printed head option B): always horizontal, so the floor is never in the
+               beam and no head raise is needed. It turns with the camera: when the head looks `yaw` to the side,
+               an echo at distance d is d sin(yaw) beside the car's axis, so only echoes nearer than
+               CORRIDOR_HALF_M / sin(|yaw|) are on the path (the whole range when it looks straight ahead).
+      "fixed"  on the chassis, straight ahead, horizontal."""
     h = max(float(cfg["sonic_height_cm"]) / 100.0, 0.01)
-    if cfg["sonic_mount"] == "head":
+    lateral = MAX_CM / 100.0
+    if cfg["sonic_mount"] == "pan":
+        yaw = abs(sonic_bearing_deg(cfg, float(cfg["cam_calib_pan"]) if pan_deg is None else pan_deg))
+        if yaw >= 75.0:
+            return 0.0
+        side = math.sin(math.radians(max(yaw - BEAM_HALF_DEG, 0.0)))
+        if side > 1e-3:
+            lateral = CORRIDOR_HALF_M / side
+        pitch = 0.0
+    elif cfg["sonic_mount"] == "head":
         # the sensor looks where the camera looks: same pose mapping as the camera (car/camera_pose.py)
         pose = servo_to_pose(cfg, float(cfg["cam_calib_pan"]) if pan_deg is None else pan_deg,
                              float(cfg["cam_calib_tilt"]) if tilt_deg is None else tilt_deg)
         if abs(pose.yaw_deg) > 15:
             return 0.0
         pitch = pose.pitch_deg
+        h = max(h - _bracket_drop_cm(cfg, pitch) / 100.0, 0.01)
     else:
         pitch = 0.0
     down = math.radians(pitch + BEAM_HALF_DEG)
     floor = h / math.sin(down) if down > math.radians(1.0) else MAX_CM / 100.0
-    return min(0.85 * floor, MAX_CM / 100.0)
+    return min(0.85 * floor, lateral, MAX_CM / 100.0)
 
 
 @dataclass

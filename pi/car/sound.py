@@ -98,6 +98,11 @@ SFX = {
     "nitro": sweep(700, 3000, 12, 0.025),
     "horn": parse("A5:3", 0.08),
     "finish": parse("C5:1 E5:1 G5:1 C6:3", 0.09),
+    # [T] lost-line recovery (car/tracking.py): the car tells the person it guides what it is doing
+    "recover_stop": parse("E5:1 C5:2", 0.09),                        # "I am stopping to look for the line"
+    "reverse_beep": parse("B5:2 R:1 B5:2 R:1 B5:2", 0.1),            # like a truck: BEFORE any movement backwards
+    "recover_alert": parse("A5:1 R:1 A5:1 R:3 A5:1 R:1 A5:1", 0.1),  # "line not found, I stay here"
+    "recovered": parse("C5:1 E5:1 G5:2", 0.08),                      # "line found, going on"
 }
 
 # --- arcade racing effects (used by the kart mode) -----------------------------------------

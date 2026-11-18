@@ -56,6 +56,13 @@ class TrackResult:
     cam_pitch_deg: float = 0.0                     # (from the servo history; geometry already accounts for it)
     clutter: float = 0.0                           # 0..1: many scattered bright blobs (glare, reflections)
     glare_frac: float = 0.0                        # fraction of the floor area that is burnt-out glare
+    # --- round 4 shared contract: [P] fills, [T] uses (docs/CONTRACTS_ROUND4.md) -----------------------------
+    alternatives: list = field(default_factory=list)   # other plausible lines of this frame, most plausible first:
+                                                   # {"path_m": [(X, Z)...] car frame, "score", "p_tape", "why"}
+    evidence: dict = field(default_factory=dict)   # why the chosen line was accepted: ground_motion 0..1 / None,
+                                                   # above_floor_edge, top_start, width_ok, blur, ... (perception.py)
+    floor_limit_v: Optional[float] = None          # image row (full-frame px) above which the picture is not floor
+    blur: float = 0.0                              # 0 sharp .. 1 heavy motion blur
 
 
 class LineTracker:
@@ -70,7 +77,9 @@ class LineTracker:
             self._kernels[n] = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (n, n))
         return self._kernels[n]
 
-    def process(self, frame, cfg, ts=None, frame_id=0):
+    def process(self, frame, cfg, ts=None, frame_id=0, floor_limit=None):
+        """floor_limit: None, or (row fraction 0..1 at the middle column, slope in rows per column) of the
+        estimated end of the floor ([P] car/floor_model.py): what is above it (walls, windows) is ignored."""
         ts = time.time() if ts is None else ts
         h0, w0 = frame.shape[:2]
         pw, ph = PROC_W, int(round(h0 * PROC_W / w0))
@@ -88,6 +97,10 @@ class LineTracker:
         skip = int(ph * int(cfg["roi_top"]) / 100)
         if skip:
             raw[:skip] = 0
+        if floor_limit is not None:
+            rows = floor_limit[0] * ph + floor_limit[1] * (np.arange(pw) - pw / 2.0)
+            if rows.max() > 0:
+                raw[np.arange(ph)[:, None] < rows[None, :]] = 0
         mask = cv2.morphologyEx(raw, cv2.MORPH_OPEN, self._kernel(cfg["morph_open"]))
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._kernel(cfg["morph_close"]))
 

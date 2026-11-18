@@ -95,6 +95,96 @@
 })();
 // ===== [C1] end =====
 
+// ===== [T] speed mode + smart tracking state =====
+// - Guide / Normal / Race buttons (Param drive_profile), the effective top speed the car computes from the mode, the
+//   knob and the override (state.autopilot: mode, v, cruise, override, guide_v), an override field in m/s
+//   (Param speed_override_mps, 0 = off) and "Recommended" (guide pace back to 0.35 m/s, override off).
+// - One status line from state.tracking (core.snapshot): what limits the speed right now (blurred picture, two
+//   possible lines, sharp corner, rejoining), the lost-line recovery phase, the hypotheses being weighed and where the
+//   tracking asks the head to look.
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const box = $("tkCtrl");
+  if (!box) return;
+  const RECOMMENDED = 0.35;
+  const touched = {};
+  const set = (key, value) => {
+    touched[key] = Date.now();
+    if (window.setParam) window.setParam(key, value);
+    else if (window.send) window.send({ t: "set", key, value });
+  };
+  const fresh = (k) => Date.now() - (touched[k] || 0) < 800;
+  const css = document.createElement("style");
+  css.textContent = `
+.tk-ctrl { margin-top: 8px; }
+.tk-modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.tk-modes button, .tk-row button { background: #0d1526; color: var(--muted); border: 1px solid var(--line); border-radius: 8px; padding: 5px 6px; font-size: 12px; cursor: pointer; }
+.tk-modes button[aria-pressed="true"] { color: var(--text); border-color: var(--cyan); box-shadow: inset 0 0 0 1px var(--cyan); }
+.tk-modes button[data-mode="race"][aria-pressed="true"] { border-color: var(--magenta, #ff4fd8); box-shadow: inset 0 0 0 1px var(--magenta, #ff4fd8); }
+.tk-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-top: 6px; font-size: 11px; color: var(--muted); }
+.tk-row #tkTop { color: var(--cyan); font-family: var(--mono, monospace); }
+.tk-row input { width: 4.6em; background: #0d1526; color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; }
+.tk-state { margin: 6px 0 0; font-size: 11px; min-height: 1.2em; color: var(--muted); }
+.tk-state.warn { color: #ffb347; } .tk-state.bad { color: #ff4d5e; }`;
+  document.head.appendChild(css);
+
+  const buttons = [...box.querySelectorAll(".tk-modes button")];
+  const over = $("tkOverride");
+  buttons.forEach((b) => b.addEventListener("click", () => {
+    set("drive_profile", b.dataset.mode);
+    buttons.forEach((o) => o.setAttribute("aria-pressed", o === b ? "true" : "false"));
+  }));
+  over.addEventListener("change", () => set("speed_override_mps", Math.max(0, +over.value || 0)));
+  $("tkRecommended").addEventListener("click", () => {
+    set("speed_override_mps", 0); set("guide_speed_mps", RECOMMENDED); set("drive_profile", "guide"); over.value = "";
+    buttons.forEach((o) => o.setAttribute("aria-pressed", o.dataset.mode === "guide" ? "true" : "false"));
+  });
+
+  const PHASE = { brake: "stopping", look: "looking where the line went", beep: "about to reverse (beep)",
+                  reverse: "reversing a few cm", look2: "looking again", arc: "creeping on an arc towards it", scan: "scanning left and right",
+                  alert: "line not found - waiting, put the car back on the line", rejoin: "line found - rejoining" };
+  function onState(m) {
+    const ap = m.autopilot || {}, tk = m.tracking || (m.plan && m.plan.track) || null;
+    if (ap.mode && !fresh("drive_profile")) {
+      buttons.forEach((b) => b.setAttribute("aria-pressed", b.dataset.mode === ap.mode ? "true" : "false"));
+    }
+    if (ap.v !== undefined) {
+      const why = ap.override ? "your override" : ap.mode === "guide" ? "walking pace" : ap.mode === "race" ? "race" : "cruise";
+      $("tkTop").textContent = `top speed ${(+ap.v).toFixed(2)} m/s (${ap.cruise}%, ${why})`;
+    }
+    if (document.activeElement !== over && !fresh("speed_override_mps") && ap.override_v !== undefined) {
+      over.value = ap.override_v > 0 ? ap.override_v : "";
+    }
+    const el = $("tkState");
+    let text = "", level = "";
+    if (tk && m.mode === "auto") {
+      const rec = tk.recovery, hyp = tk.hyp || {};
+      if (rec) {
+        text = `Lost line: ${PHASE[rec.phase] || rec.phase}` + (rec.side ? ` (${rec.side > 0 ? "right" : "left"})` : "")
+          + (rec.reversed_cm ? `, reversed ${rec.reversed_cm} cm` : "");
+        level = rec.phase === "alert" ? "bad" : "warn";
+      } else if (tk.corner) {
+        text = `Sharp corner ${tk.corner.side > 0 ? "right" : "left"}: ${tk.corner.phase === "turn" ? "full lock" : "creeping, looking into the exit"}`;
+        level = "warn";
+      } else if (hyp.ambiguity > 0.05) {
+        text = `Two possible lines (${Math.round(hyp.ambiguity * 100)}% undecided): slowing down and looking`;
+        level = "warn";
+      } else if (tk.cap) {
+        text = `Speed limited: ${tk.cap[1]} (${(+tk.cap[0]).toFixed(2)} m/s)`;
+      } else if (hyp.used && hyp.used !== "chosen") {
+        text = `Route memory: following the detector's ${hyp.used}`;
+      }
+      if (tk.head && !rec) text += (text ? " · " : "") + `head ${tk.head.yaw > 0 ? "right" : "left"} ${Math.abs(tk.head.yaw).toFixed(0)}°`;
+    }
+    el.textContent = text;
+    el.className = "tk-state " + level;
+  }
+  if (window.G7 && window.G7.on) window.G7.on("state", onState);
+  else window.addEventListener("car:state", (e) => onState(e.detail));
+})();
+// ===== [T] end =====
+
 // ===== [C2] gaze =====
 // The "Autopilot moves the camera" toggle in the camera card, and what the gaze controller is doing right now.
 (() => {

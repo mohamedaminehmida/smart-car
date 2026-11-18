@@ -9,14 +9,17 @@ import cv2
 from .camera import CameraSource
 from .config import Config, params_for_ui
 from .controller import AutoOutput, PathFollower, SteeringController, clamp, line_length
-from .drive import StartAssist, apply_balance, lift_stall, mix_differential
+from .drive import StartAssist, apply_balance, lift_stall, mix_differential, vector_torque
 from .gaze import GazeController
 from .kart import KartMode
 from .lights import COLORS, USER_MODES, Lights
+from .ground_motion import MotionHistory
 from .odometry import DriveCalibrator, VisualOdometry, telemetry as vodo_telemetry
 from .perception import Perception
 from .pilots import ModelBank
 from .ranging import ObstacleView, SonicSensor, fuse, sonic_coverage_m, speed_limit
+from .safety import safety_profile
+from .tracking import apply_head_request
 from .camera_pose import ServoHistory, servo_to_pose
 from .calibration import BIT as CALIB_BIT, Calibration
 from .sound import SONGS, Sound
@@ -218,6 +221,9 @@ class CarCore:
         # where the head was, so each frame is measured with the camera angles it was taken with
         self.servo_hist = ServoHistory()
         self.vision.perception.pose_at = self._camera_pose_at
+        # === [P] init: what the car did recently, for "does the line move like the floor?" (car/ground_motion.py) ===
+        self.motion_hist = MotionHistory()
+        self.vision.perception.motion = self.motion_hist
         # === [A] init ===
         self.vodo = VisualOdometry(self.cfg)        # real ground speed from the camera (read-only for others)
         self.vision.vodo = self.vodo                # fed by the vision thread
@@ -230,6 +236,9 @@ class CarCore:
         self.pilot = self.models.select(self.cfg)
         # === [C2] init ===
         self.gaze = GazeController()     # autopilot moves the camera head (car/gaze.py)
+        # === [T] init (smart tracking, car/tracking.py) ===
+        self.head_request = None         # where the tracking wants the head to look ([G]'s gaze obeys it)
+        self.vector = 0.0                # extra rear-wheel torque vectoring asked by the pilot this tick (0..1)
         # === [D] init ===
         self.sessions = SessionRecorder(self)     # autopilot runs -> pi/recordings/sessions/ (car/session_log.py)
         self.vision.sessions = self.sessions
@@ -438,6 +447,22 @@ class CarCore:
         self.sound.sfx("estop")
         self._event("estop", text, "danger", rumble=True)
 
+    def _adopt_sensor_fov(self, now):
+        """The Pi camera knows how much of its sensor it uses: until the camera is calibrated on this car, take the
+        field of view from there instead of a guess (the first real tests had a cropped, ~22 deg picture while the
+        settings assumed 60 deg: every distance was wrong)."""
+        if now - getattr(self, "_fov_checked", 0.0) < 1.0:
+            return
+        self._fov_checked = now
+        fov = (getattr(self.camera, "info", None) or {}).get("hfov_deg")
+        cfg = self.cfg
+        if not fov or int(cfg["cam_calib_done"] or 0) or abs(float(cfg["cam_hfov_deg"]) - fov) < 2.0:
+            return
+        old = float(cfg["cam_hfov_deg"])
+        cfg.set("cam_hfov_deg", float(fov))
+        self._event("saved", f"Field of view set from the camera sensor: {fov:.0f} deg (was {old:.0f}). "
+                             f"Run Calibrate camera to measure the rest.")
+
     def _watch_line(self, now):
         """Is there a line the autopilot could follow? Used to refuse to start it blind, and for the UI."""
         r, cfg = self.vision.result, self.cfg
@@ -469,6 +494,9 @@ class CarCore:
             self.mode = "auto"
             self.sound.sfx("autopilot_on")
             self._event("auto", "Autopilot engaged.")
+            if self.cfg["vision_mode"] == "simple":
+                self._event("auto", "Simple detector: the following models, line map, speed plan and gaze are NOT "
+                                    "used (old PID). Choose the 'tape' detector in Tuning > Vision.", "warn")
             # === [D] hook: session starts ===
             self.sessions.start(time.time())
         elif not on and self.mode == "auto":
@@ -515,6 +543,7 @@ class CarCore:
         steer_cmd = 0.0
         self.auto_state = "idle"
         self.plan = {}
+        self.head_request, self.vector = None, 0.0      # [T] set again below while the autopilot asks for them
 
         if self.estop or not self.link_ok:
             self.steer = 0.0
@@ -541,6 +570,20 @@ class CarCore:
                 AutoOutput(self.steer, 0.0, "checking", plan={})
             self.auto_state = out.state
             self.plan = out.plan
+            # === [T] hook: tracking layer -> head request, torque vectoring, events (beeps before reversing ...) ===
+            trk = getattr(pilot, "tracking", None)
+            if trk is not None and self._look is None:
+                self.head_request, self.vector = trk.head_request, float(getattr(out, "vector", 0.0) or 0.0)
+                for kind, text, level, sfx in trk.pop_events():
+                    self._event(kind, text, level, rumble=level == "danger")
+                    if sfx:              # (the warning before reversing and the alert are never skipped)
+                        self.sound.sfx(sfx, interrupt=sfx in ("reverse_beep", "recover_alert"))
+            if pilot is self.ctrl and not nitro:
+                # The "simple" detector's PID has no speed plan: at least respect the safety knob's cruise speed
+                # (real tests ran at 55-65 % with safety 90 because of this).
+                cap = safety_profile(cfg).cruise_pct
+                if abs(out.speed) > cap:
+                    out.speed = cap if out.speed > 0 else -cap
             if self._look is not None:
                 self.auto_state = "checking"
             elif self.blocked and not out.stop:
@@ -585,6 +628,7 @@ class CarCore:
             self.blocked, self._clear_since = False, None
             self.pilot.v_limit = None
         self._watch_line(now)
+        self._adopt_sensor_fov(now)
         self._apply_motion(target, steer_cmd, dt, nitro, diff)
         self.pilot.observe(now, dt, cfg, self.wheels[0], self.wheels[1], self.steer)   # dead-reckoning history
         self.kart.update(now, abs(self.speed), nitro, diff)
@@ -592,6 +636,8 @@ class CarCore:
         self.calib.tick(now)
         # === [C2] hook: in auto mode the gaze controller sets pan_t / tilt_t here ===
         self.gaze.step(self, now, dt)
+        # === [T] hook: head requests of the tracking layer (fallback; a gaze that sets `obeys_requests` does it) ===
+        apply_head_request(self, now)
         self._apply_camera(now, dt)
         self._update_lights(nitro)
         # === [D] hook: per-tick telemetry for the session recorder ===
@@ -684,9 +730,21 @@ class CarCore:
             else:
                 if v:
                     v = (1 if v > 0 else -1) * max(abs(v), min_drive)
-                d = float(cfg["diff_assist"])
-                left = clamp(v * (1 + d * steer_cmd), -100, 100)
-                right = clamp(v * (1 - d * steer_cmd), -100, 100)
+                # === [T] rear-wheel torque vectoring: the inner wheel slower, the outer faster (drive.vector_torque;
+                # it includes the older diff_assist). The inner wheel keeps at least min_drive, except in the
+                # sharp-corner manoeuvre (self.vector > 0), where it may slow down to a stop (pivot). Autopilot only:
+                # manual driving keeps the kit's equal wheel speeds (plus diff_assist), as the driver expects. ===
+                if self.mode == "auto":
+                    left, right = vector_torque(v, steer_cmd, cfg, self.vector)
+                    if self.vector > 0:
+                        left, right = lift_stall(left, min_drive), lift_stall(right, min_drive)
+                    elif v:
+                        left = (1 if v > 0 else -1) * max(abs(left), min_drive)
+                        right = (1 if v > 0 else -1) * max(abs(right), min_drive)
+                else:
+                    d = float(cfg["diff_assist"])
+                    left = clamp(v * (1 + d * steer_cmd), -100, 100)
+                    right = clamp(v * (1 - d * steer_cmd), -100, 100)
                 left, right = apply_balance(left, right, float(cfg["balance"]))
         else:
             # Differential steering: the two front wheels turn at different speeds.
@@ -703,6 +761,7 @@ class CarCore:
             self.hw.steer(round(self.start_assist.steer_angle(angle, cfg) * 4) / 4)
         self.drive_cal.observe(now, cmd_power, steer_cmd, self.vodo.speed_at(now),
                                assisted=self.start_assist.kicking or nitro or diff or not enabled)
+        self.motion_hist.record(now, cmd_power, steer_cmd, self.vodo.speed_at(now), self.vodo.ts)   # [P]
         if self.start_assist.alert:
             self._event("stall", self.start_assist.pop_alert(), "warn", rumble=True)
         self.wheels = (left, right)
@@ -732,7 +791,7 @@ class CarCore:
         elif nitro:
             state = "nitro"
         elif self.mode == "auto":
-            state = "search" if self.auto_state == "search" else "auto"
+            state = "search" if self.auto_state == "search" else "auto"     # ([T] lost-line recovery is "search" too)
         else:
             state = "manual" if abs(self.speed) > 1 else "idle"
         self.lights.set_state(state)
@@ -781,6 +840,7 @@ class CarCore:
             "fps": round(self.vision.fps, 1), "latency": round(self.vision.latency_ms),
             "proc_ms": round(self.vision.proc_ms, 1),
             "camera": self.camera.backend, "camera_error": self.camera.error,
+            "camera_info": getattr(self.camera, "info", {}),
             "playing": self.sound.now_playing,
             "led": {"mode": self.lights.mode, "color": self.lights.color},
             "cfg_version": self.cfg.version,
@@ -790,4 +850,6 @@ class CarCore:
             "vodo": vodo_telemetry(self.vodo, self.drive_cal, self.start_assist),     # [A]
             "events": list(self.events),
             "gaze": self.gaze.snapshot(time.time()),     # [C2]
+            # [T] smart tracking: speed mode, lost-line recovery phase, hypotheses, head request (also in plan.track)
+            "tracking": dict(self.models.tracking.snapshot(), head_request=self.head_request),
         }

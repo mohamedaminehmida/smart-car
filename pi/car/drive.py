@@ -34,6 +34,55 @@ def lift_stall(w, min_drive):
     return (1.0 if w > 0 else -1.0) * max(abs(w), min_drive)
 
 
+def vector_torque(v, steer, cfg, boost=0.0):
+    """[T] Rear-wheel torque vectoring with the steering servo: (left, right) wheel percent for speed v (signed
+    percent) and steering -1..+1.
+
+    Why: the two rear motors are driven separately. With the same power on both they act like a locked axle and
+    push the car straight on in a bend (understeer). In a bend of curvature k (from the steering angle, bicycle
+    model) the wheels are track/2 either side of the car's axis, so the outer one must run at v (1 + k track / 2)
+    and the inner one at v (1 - k track / 2): an electronic differential. Param `torque_vector` is the gain on that
+    difference (1 = exact, 0 = off, more = the wheels help the turn). `boost` 0..1 (the sharp-corner manoeuvre)
+    moves the inner wheel further towards standstill (1 = stopped: the car pivots about it). The older
+    `diff_assist` Param (difference proportional to the steering command) is still added. The mean power is kept;
+    if a wheel would exceed 100 % both are scaled down together (the turn radius is kept)."""
+    if not v:
+        return 0.0, 0.0
+    span = math.radians(float(cfg["steer_max_deg"]))
+    wheelbase = max(float(cfg["wheelbase_cm"]) / 100.0, 0.05)
+    half = float(cfg["track_width_cm"]) / 200.0
+    kappa = math.tan(max(-1.0, min(1.0, steer)) * span) / wheelbase
+    d = float(cfg["torque_vector"]) * kappa * half + float(cfg["diff_assist"]) * steer
+    d = max(-1.0, min(1.0, d))
+    if boost > 0.0 and abs(steer) > 0.05:
+        side = 1.0 if steer > 0 else -1.0
+        if d * side >= 0:
+            d = side * (abs(d) + min(boost, 1.0) * (1.0 - abs(d)))
+    left, right = v * (1.0 + d), v * (1.0 - d)
+    peak = max(abs(left), abs(right))
+    if peak > 100.0:
+        left, right = left * 100.0 / peak, right * 100.0 / peak
+    return left, right
+
+
+def vectored_yaw_gain(left, right, steer, cfg):
+    """[T] How much faster than the steering geometry alone the car turns when the rear wheels are driven with a
+    bigger speed difference than the bend needs: yaw rate = geometry x this factor (>= 1). Only the EXCESS counts
+    (`axle_yaw_share` of it): an exact or missing differential leaves the bicycle model as it was."""
+    try:
+        share = float(cfg["axle_yaw_share"])
+    except KeyError:
+        return 1.0
+    mean = (left + right) / 2.0
+    if share <= 0.0 or abs(mean) < 1e-6 or abs(steer) < 0.02 or left == right:
+        return 1.0
+    kappa = math.tan(steer * math.radians(float(cfg["steer_max_deg"]))) / max(float(cfg["wheelbase_cm"]) / 100.0, 0.05)
+    kappa_w = (left - right) / mean / (float(cfg["track_width_cm"]) / 100.0)     # curvature the wheels alone ask for
+    if kappa_w * kappa <= 0 or abs(kappa_w) <= abs(kappa):
+        return 1.0
+    return 1.0 + share * (kappa_w / kappa - 1.0)
+
+
 # ---- start-up assist: getting the car out of static friction -------------------------------------------------
 KICK_RAMP_S = 0.12        # after the kick the power glides down to the command over this time (no jerk)
 REST_S = 0.3              # without odometry: a wheel commanded 0 for this long is taken to be standing still

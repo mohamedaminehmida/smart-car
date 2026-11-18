@@ -71,7 +71,28 @@ python tools/session_report.py recordings/sessions/20261120-101500_pursuit_s50 -
 
 It writes `report.html` in each run's folder (and `index.html` comparing the runs when there are several). Plots use
 matplotlib when it is installed, else plain SVG; the pictures of the key moments need OpenCV. Every recorded
-`raw.mp4` is also good training material for `tape_label.py` (it is the plain camera, like the Rec button).
+`raw.avi` / `raw.mp4` is also good training material for `tape_label.py` (it is the plain camera, like the Rec button).
+
+## Replaying recorded runs through the current code (`replay.py`)
+
+```bash
+python tools/replay.py tests/data/real/sessions/20261118-104325_hybrid_s90            # the run's own detector
+python tools/replay.py SESSION --detector tape --set check_tape_width=false --video /tmp/s2.mp4
+python tools/replay.py SESSION --detector tape --pilot hybrid       # + what the hybrid model would have commanded
+python tools/replay.py --all                                        # all real sessions + screenshots: summary table
+python tools/replay.py --all --detector tape --json before.json     # save the numbers, change the code, compare
+```
+
+Each frame is replayed at its recorded time with the run's own settings (`meta.json`, `--set key=value` to try a
+change) and the head pose recorded in the telemetry, so the result is what the car would see today. Against the hand
+labels (`tests/data/real/labels.json`, format in `tests/data/real/README.md`) it reports: tape recall (on frames where
+the tape is clearly visible), precision, false lines by cause (reflection, window, wall, object, floor), centre-line
+error in pixels and in cm (with the run's camera model), jumps between frames, vision time. `--video` writes a
+side-by-side video (recorded on the left - overlay video, or raw + telemetry + the recorded line from detector.jsonl -
+new detector on the right, labels drawn on both), `--out DIR` one JSONL per run with every frame's detection,
+candidates, alternatives and verdict. `tests/test_real_replay.py` runs the same metrics in the test suite with
+minimum thresholds: raise them when a detector gets better. `tools/label_real.py` rebuilds the labels from their
+source (`tests/data/real/label_source.py`) and draws check sheets.
 
 ## Comparing the following models in the simulator
 
@@ -85,3 +106,13 @@ It prints, per run, whether the car finished correctly (stopped at the real end 
 sideways error, the mean speed, the time and the pilot's CPU time per tick, then a summary per model and safety level.
 `--video DIR` writes one mp4 per run (camera + detected / expected / predicted line, and a top view of the map) to
 compare the models by eye; `--json FILE` saves the numbers. Needs only numpy + OpenCV.
+
+## Camera calibration tools ([G], round 4)
+
+* `calib_target.py`: writes a printable A4 chessboard (`calib_target_A4.pdf` / `.png`, 8 x 5 squares of 30 mm with a
+  100 mm check bar). Optional extra for the Smart calibration ("Printed target on the floor"): print at 100 %, lay it
+  flat beside the tape, in view of the camera.
+* `calib_from_video.py <session folder | video>`: what a recorded run says about the camera. On frames with a
+  confident straight tape, the tape's known width gives the camera angle and the lens height for a few candidate
+  fields of view, next to what the run's saved calibration measured for the tape's width. Example (first real run):
+  saved calibration -> the 5 cm tape measures 9.3 cm; with a 52 deg field of view the camera looks 34 deg down from 9.3 cm.

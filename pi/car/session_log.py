@@ -4,21 +4,37 @@ Why: on the track nobody can watch the camera, the planner and the speed at the 
 in the second bend" is not enough to fix anything. Every time the autopilot engages, a session folder is created:
 
     pi/recordings/sessions/<YYYYmmdd-HHMMSS>_<model>_s<safety>/
-        meta.json        start time, the full settings, model, safety, software versions
-        telemetry.jsonl  ~20 lines per second: state, speed, steering, plan, detection, camera head, obstacle ...
+        meta.json        start time, the full settings, what differs from the defaults, the calibration state,
+                         software versions (git), "state": recording -> finished (or unfinished after a crash)
+        telemetry.jsonl  ~20 lines per second: state, speed, steering, plan, detection, camera head, obstacle,
+                         control-loop timing (jitter) ...
+        detector.jsonl   one line per camera frame: candidates with scores and key features, chosen line,
+                         alternatives / evidence, floor limit, blur, camera pose, exposure / gain / lux, vision time
+        system.jsonl     every 2 s: CPU temperature, throttling (under-voltage!), load, memory, recorder queues
         events.jsonl     what happened (engaged, line lost, obstacle, end of line, user marks ...)
-        raw.mp4          the camera (~10 fps), also usable as training data
-        overlay.mp4      the "Tracking" view with a HUD (time, state, model, speed, steering, speed limit)
+        raw.avi          the camera (~10 fps), also usable as training data
+        overlay.avi      the "Tracking" view with a HUD (time, state, model, speed, steering, speed limit)
         summary.json     written at the end: duration, how it ended, mean / max speed, max offset, time lost ...
 
-The team downloads the zip from the console and runs tools/session_report.py on a PC to get plots and pictures.
+The team downloads the zip from the console and runs tools/session_report.py on a PC to get plots and pictures,
+and tools/replay.py to re-run a newer detector on the same frames.
 
 Rules that keep the car safe (the recorder only READS the core's state, it never changes the driving):
 * The 50 Hz control loop and the vision thread never touch the disk. They only append to small bounded queues;
   a background writer thread does the JSON encoding, the overlay drawing, the video encoding and the file I/O.
-  When the writer cannot keep up (slow SD card), frames are DROPPED and counted, never waited for.
+  When the writer cannot keep up (slow SD card), frames / lines are DROPPED and counted, never waited for.
 * Disk: videos stop when the SD card has less than `session_min_free_mb` free, everything stops below 60 MB,
   and only the newest `session_keep` sessions are kept.
+
+A recording survives a crash, a kill or a power cut (the empty session of 17 Nov 17:46: every file 0 bytes but
+meta.json - the program stopped during the first second, before anything was flushed, and an .mp4 that is not
+closed has no index and cannot be read at all):
+* the text files are flushed after every pass of the writer (a few times per second) and synced to the SD card
+  every 2 s; meta.json is written first, atomically, with "state": "recording";
+* the videos are AVI files (same MPEG-4 codec as before): an AVI that was never closed is still readable up to the
+  last ~32 kB the encoder had not written yet (~2 frames of the real camera), an MP4 is not readable at all;
+* a session left "recording" by a crash is found the next time the recorder starts: it gets a summary.json with
+  end_reason "unfinished" (computed from what was saved) and the console lists it as such.
 """
 import json
 import os
@@ -38,13 +54,20 @@ import numpy as np
 PI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SESSIONS_DIR = os.path.join(PI_DIR, "recordings", "sessions")
 NAME_RE = re.compile(r"^\d{8}-\d{6}[A-Za-z0-9_.\-]{0,80}$")   # safe folder names only (no "/" and no "..")
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2         # 2: detector.jsonl, system.jsonl, AVI videos, meta "state", config diff, calibration
 
 TELEMETRY_HZ = 20          # telemetry lines per second (the control loop runs at 50 Hz)
 FRAME_QUEUE = 6            # frames waiting for the writer; one more is dropped instead of waiting
 LINE_QUEUE = 4000          # telemetry / event lines waiting for the writer (~3 minutes of a stalled card)
+DET_QUEUE = 3000           # detector lines waiting for the writer (they are dropped first when it stalls)
 PREROLL_MAX_FRAMES = 40
+PREROLL_MAX_DET = 120      # detector lines kept from before engaging
 DISK_CHECK_S = 5.0
+FSYNC_S = 2.0              # text files are pushed to the SD card this often (power cut: lose at most this much)
+SYSTEM_S = 2.0             # Pi health sample (CPU temperature, throttling, load) this often
+# Video container / codec, first that works. AVI: readable even when the program dies before closing it.
+VIDEO_FORMATS = ((".avi", "mp4v"), (".avi", "MJPG"), (".mp4", "mp4v"))
+VIDEO_EXTS = (".avi", ".mp4")
 STOP_ALL_FREE_MB = 60      # below this even the telemetry stops (the config file must still fit)
 MAX_GAP_REPEAT_S = 2.0     # a frame missing from the video is replaced by the previous one, up to this long
 LOST_STATES = ("search", "lost", "memory")
@@ -97,7 +120,10 @@ def _probe(obj, attrs=("state", "mode", "speed_mps", "moving", "dist_m", "target
     try:
         snap = getattr(obj, "snapshot", None)
         if callable(snap):
-            return snap()
+            try:
+                return snap()
+            except TypeError:                # some snapshots need the time (e.g. GazeController.snapshot(now))
+                return snap(time.time())
         if isinstance(obj, dict):
             return dict(obj)
         out = {a: getattr(obj, a) for a in attrs if hasattr(obj, a)}
@@ -119,13 +145,14 @@ def free_mb(path):
 def _versions():
     v = {"format": FORMAT_VERSION, "python": sys.version.split()[0], "opencv": cv2.__version__,
          "numpy": np.__version__, "platform": platform.platform(), "host": platform.node()}
-    try:
-        out = subprocess.run(["git", "-C", PI_DIR, "describe", "--always", "--dirty", "--tags"],
-                             capture_output=True, text=True, timeout=2)
-        if out.returncode == 0:
-            v["git"] = out.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
+    for key, cmd in (("git", ["describe", "--always", "--dirty", "--tags"]), ("git_commit", ["rev-parse", "HEAD"]),
+                     ("git_branch", ["rev-parse", "--abbrev-ref", "HEAD"]), ("git_date", ["log", "-1", "--format=%ci"])):
+        try:
+            out = subprocess.run(["git", "-C", PI_DIR] + cmd, capture_output=True, text=True, timeout=2)
+            if out.returncode == 0:
+                v[key] = out.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            break
     try:
         from .config import CONFIG_VERSION
         v["config"] = CONFIG_VERSION
@@ -144,6 +171,151 @@ def model_name(cfg):
 
 def _slug(text):
     return re.sub(r"[^A-Za-z0-9\-]+", "-", str(text)).strip("-")[:24] or "x"
+
+
+def config_diff(values):
+    """{key: [default, value]} for every setting that is not at its default (what the team changed)."""
+    try:
+        from .config import PARAMS
+    except ImportError:
+        return {}
+    out = {}
+    for p in PARAMS:
+        if p.key in values and values[p.key] != p.default:
+            out[p.key] = [p.default, values[p.key]]
+    return out
+
+
+def calibration_state(core):
+    """Camera calibration as the car believes it (helps to judge any metric value of the run)."""
+    cfg = core.cfg
+    keys = ("cam_calibrated", "cam_calib_done", "cam_height_cm", "cam_pitch_deg", "cam_hfov_deg", "cam_calib_tilt",
+            "cam_calib_pan", "cam_tilt_gain", "cam_pan_gain", "cam_servo_lag_s", "cam_lens_arm_cm", "cam_pan_arm_cm",
+            "tape_width_cm", "line_pan", "line_tilt")
+    out = {k: _cfg(cfg, k) for k in keys if _cfg(cfg, k) is not None}
+    try:
+        from .calibration import BIT
+        done = int(_cfg(cfg, "cam_calib_done", 0) or 0)
+        out["steps_done"] = [name for name, bit in BIT.items() if done & bit]
+        out["steps_missing"] = [name for name, bit in BIT.items() if not done & bit]
+    except (ImportError, TypeError, ValueError):
+        pass
+    try:
+        out["head"] = {"pan": _r(core.pan, 1), "tilt": _r(core.tilt, 1)}
+        pose = core.vision.perception.frame_pose(time.time())
+        out["pose_now"] = {"yaw_deg": _r(pose.yaw_deg, 2), "pitch_deg": _r(pose.pitch_deg, 2)}
+    except Exception:
+        pass
+    try:
+        snap = core.calib.snapshot()
+        out["wizard"] = {k: snap.get(k) for k in ("done", "results") if k in snap}
+    except Exception:
+        pass
+    return out
+
+
+def _round_pts(pts, nd=1, n_max=12):
+    """A polyline, subsampled to at most n_max points and rounded (detector.jsonl stays small)."""
+    try:
+        a = np.asarray(pts, float).reshape(-1, 2)
+    except (TypeError, ValueError):
+        return []
+    if len(a) == 0:
+        return []
+    a = a[np.all(np.isfinite(a), axis=1)]
+    if len(a) > n_max:
+        a = a[np.unique(np.linspace(0, len(a) - 1, n_max).round().astype(int))]
+    return np.round(a, nd).tolist() if nd else np.round(a).astype(int).tolist()
+
+
+CAND_KEYS = ("sharp", "persp", "anchor", "glare", "surround", "length", "contrast", "track", "elong", "side")
+
+
+def detector_row(res, t_rel, proc_ms=None, lat_ms=None, cam_meta=None, frame_size=None):
+    """What the detector saw in one frame, compact (~0.5-1 kB). Built in the vision thread: cheap, never raises."""
+    try:
+        r = {"t": round(t_rel, 3), "fid": int(res.frame_id), "found": bool(res.found), "conf": _r(res.conf, 3)}
+        if proc_ms is not None:
+            r["ms"] = round(proc_ms, 1)
+        if lat_ms is not None:
+            r["lat"] = int(lat_ms)
+        if not res.found:
+            r["why"] = str(res.reason)[:90]
+        r["pose"] = [_r(getattr(res, "cam_yaw_deg", 0.0), 2), _r(getattr(res, "cam_pitch_deg", 0.0), 2)]
+        if res.metric:
+            line = res.points_px
+            if res.found:
+                r.update(off=_r(res.offset_m * 100, 1), head=_r(res.heading_deg, 1), curv=_r(res.curvature, 3),
+                         vis=_r(res.visible_m * 100, 1))
+                path = getattr(res, "path_m", None) or []
+                if len(path) >= 2:
+                    r["path"] = _round_pts(path, 3, 16)
+                if getattr(res, "end_in_view", None) is not None:
+                    r["end"] = bool(res.end_in_view)
+        else:
+            line = []
+            if res.points and frame_size:
+                sx, sy = frame_size[0] / float(res.size[0]), frame_size[1] / float(res.size[1])
+                line = [(x * sx, y * sy) for x, y in res.points]
+            r.update(err=_r(res.err, 3), head=_r(res.heading_deg, 1), thr=int(res.thr))
+        if line:
+            r["line"] = _round_pts(line, 0, 12)
+        m = (res.debug or {}).get("m")
+        cands = getattr(m, "candidates", None) if m is not None else None
+        if cands:
+            s = float(getattr(m, "scale", 1.0) or 1.0)
+            out = []
+            for c in cands[:4]:
+                d = {"s": _r(c.score, 2)}
+                if c.contour is not None:
+                    x, y, bw, bh = cv2.boundingRect(c.contour)
+                    d["b"] = [int(x * s), int(y * s), int((x + bw) * s), int((y + bh) * s)]
+                d["f"] = {k: c.feats[k] for k in CAND_KEYS if k in c.feats}
+                out.append(d)
+            r["cands"] = out
+            r["n_cands"] = len(cands)
+        alts = getattr(res, "alternatives", None)          # round-4 contract ([P] fills, [T] uses)
+        if alts:
+            r["alts"] = [{"path": _round_pts(a.get("path_m") or [], 3, 8), "score": _r(a.get("score"), 2),
+                          "p": _r(a.get("p_tape"), 2), "why": str(a.get("why", ""))[:60]} for a in list(alts)[:3]]
+        ev = getattr(res, "evidence", None)
+        if ev:
+            r["ev"] = {k: (_r(v, 3) if isinstance(v, (float, np.floating)) else v) for k, v in dict(ev).items()}
+        for attr, key, nd in (("floor_limit_v", "floor_v", 1), ("blur", "blur", 3), ("clutter", "clutter", 3),
+                              ("glare_frac", "glare", 3), ("white_frac", "white", 3)):
+            v = getattr(res, attr, None)
+            if v is not None:
+                r[key] = _r(v, nd)
+        if cam_meta:
+            r["cam"] = cam_meta
+        obs = getattr(res, "obstacle", None)
+        if obs:
+            r["obs"] = {"d": _r(obs.get("distance_m"), 3), "kind": obs.get("kind"), "hits": obs.get("hits")}
+        return r
+    except Exception as e:      # someone else's new field must never stop the vision thread
+        return {"t": round(t_rel, 3), "error": repr(e)[:120]}
+
+
+def _write_json(path, obj):
+    """Atomic JSON file: a crash leaves either the old or the new file, never half of one."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1, default=_jsonable)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    os.replace(tmp, path)
+
+
+def video_file(folder, kind):
+    """Path of a session's video ("raw" / "overlay"): .avi (format 2) or .mp4 (older sessions), or None."""
+    for ext in VIDEO_EXTS:
+        p = os.path.join(folder, kind + ext)
+        if os.path.isfile(p):
+            return p
+    return None
 
 
 class _Stats:
@@ -253,6 +425,14 @@ class _Session:
         self.last_flush = 0.0
         self.last_disk = 0.0
         self.min_free_mb = None
+        # [R] richer recording
+        self.det_rows = 0               # detector lines queued
+        self.det_dropped = 0            # ... dropped because the writer was behind
+        self.vfmt = None                # (extension, fourcc) of the videos
+        self.last_fsync = 0.0
+        self.last_sys = 0.0
+        self.health = {"cpu_c_max": None, "throttle_flags": [], "loop_dt_ms_max": 0.0, "loop_work_ms_max": 0.0,
+                       "vision_ms_max": 0.0}
 
 
 class SessionRecorder:
@@ -269,6 +449,7 @@ class SessionRecorder:
         self._alive = True
         self._pre_frames = deque()      # (ts, frame, res, hud) kept while no session runs: the seconds before engage
         self._pre_rows = deque()
+        self._pre_det = deque(maxlen=PREROLL_MAX_DET)    # (ts, detector row) before engage
         self._last_frame_t = 0.0
         self._last_row_t = 0.0
         self._seen_event = 0
@@ -276,6 +457,13 @@ class SessionRecorder:
         self.last = None                # short summary of the last finished session
         self.free_mb = None
         self._versions = None
+        self._recovered = False         # unfinished sessions of an earlier run were looked for
+        # control-loop timing between two telemetry lines (jitter of the 50 Hz loop)
+        self._tick_prev = None
+        self._tick_dt_max = 0.0
+        self._tick_work_max = 0.0
+        self._tick_n = 0
+        self._tick_late = 0
 
     # -- settings --------------------------------------------------------------------------------------
     def _on(self):
@@ -290,6 +478,9 @@ class SessionRecorder:
     def _videos(self):
         v = str(_cfg(self.core.cfg, "session_video", "raw+overlay"))
         return tuple(x for x in ("raw", "overlay") if x in v)
+
+    def _det_on(self):
+        return bool(_cfg(self.core.cfg, "session_detector_log", True))
 
     # -- life of a session (called from the websocket / control threads: no disk access here) -----------
     @property
@@ -317,8 +508,13 @@ class SessionRecorder:
                     "start_epoch": round(now, 3), "model": model, "safety": safety,
                     "auto_speed": _cfg(cfg, "auto_speed"), "detector": _cfg(cfg, "vision_mode"),
                     "camera": getattr(getattr(self.core, "camera", None), "backend", None),
+                    "camera_info": dict(getattr(getattr(self.core, "camera", None), "info", None) or {}),
                     "telemetry_hz": TELEMETRY_HZ, "fps": self._fps(), "videos": list(self._videos()),
+                    "state": "recording", "format": FORMAT_VERSION,
+                    "detector_log": self._det_on(),
                     "config": cfg.as_dict()}
+            meta["config_diff"] = config_diff(meta["config"])
+            meta["calibration"] = calibration_state(self.core)
             s = _Session(name, os.path.join(self.root, name), now, meta, self._fps(), self._videos(),
                          60.0 * float(_cfg(cfg, "session_max_min", 15)))
             # the seconds before engaging (list() of a deque is atomic: the vision / control threads may append)
@@ -336,6 +532,13 @@ class SessionRecorder:
                 if ts is not None and now - window <= ts <= now:
                     row["t"] = round(ts - now, 3)
                     s.lines.append(("telemetry", row))
+            det = list(self._pre_det)
+            self._pre_det.clear()
+            for ts, row in det:
+                if now - window <= ts <= now:
+                    row["t"] = round(ts - now, 3)
+                    s.lines.append(("detector", row))
+                    s.det_rows += 1
             s.lines.append(("events", {"t": 0.0, "kind": "session", "text": f"Autopilot engaged ({model}, safety "
                                        f"{'-' if safety is None else safety}). Recording {name}.", "level": "info"}))
             self._seen_event = self._last_event_id()
@@ -379,6 +582,8 @@ class SessionRecorder:
                 self._pre_frames.clear()
             return
         now = time.time() if now is None else now
+        if self._det_on() and res is not None:
+            self._detector_line(s, frame, res, now)
         if now - self._last_frame_t < 1.0 / self._fps() - 2e-3 or frame is None:
             return
         self._last_frame_t = now
@@ -401,10 +606,54 @@ class SessionRecorder:
             while self._pre_frames and self._pre_frames[0][0] < ts - n / self._fps() - 0.2:
                 self._pre_frames.popleft()          # old frames from before a pause
 
+    def _detector_line(self, s, frame, res, t_start):
+        """Vision thread: one compact detector.jsonl line per processed frame (never blocks, drops when behind).
+        `t_start` = when the vision thread started on this frame: the time since then is the vision work."""
+        done = time.time()
+        ts = getattr(res, "ts", 0.0) or t_start
+        meta = None
+        try:
+            get = getattr(getattr(self.core, "camera", None), "frame_meta", None)
+            meta = get(res.frame_id) if callable(get) else None
+        except Exception:
+            meta = None
+        size = (frame.shape[1], frame.shape[0]) if frame is not None else None
+        proc = (done - t_start) * 1000.0
+        if s is None:
+            self._pre_det.append((ts, detector_row(res, 0.0, proc, (t_start - ts) * 1000.0, meta, size)))
+            return
+        if len(s.lines) >= DET_QUEUE:
+            s.det_dropped += 1
+            return
+        s.lines.append(("detector", detector_row(res, ts - s.t0, proc, (t_start - ts) * 1000.0, meta, size)))
+        s.det_rows += 1
+        if proc > s.health["vision_ms_max"]:
+            s.health["vision_ms_max"] = round(proc, 1)
+
+    def _loop_timing(self, now):
+        """Control thread: how regular the 50 Hz loop is (time between ticks, work inside a tick)."""
+        work = max(0.0, (time.time() - now) * 1000.0)
+        if self._tick_prev is not None:
+            dt = (now - self._tick_prev) * 1000.0
+            self._tick_dt_max = max(self._tick_dt_max, dt)
+            if dt > 30.0:                  # a tick 50 % late
+                self._tick_late += 1
+        self._tick_prev = now
+        self._tick_work_max = max(self._tick_work_max, work)
+        self._tick_n += 1
+
+    def _take_loop_stats(self):
+        out = {"dt_max": _r(self._tick_dt_max, 1), "work_max": _r(self._tick_work_max, 2), "n": self._tick_n,
+               "late": self._tick_late}
+        self._tick_dt_max = self._tick_work_max = 0.0
+        self._tick_n = self._tick_late = 0
+        return out
+
     def on_tick(self, now):
         """Control thread, end of every 50 Hz tick: telemetry (decimated) and the end of the session."""
         s = self._cur
         core = self.core
+        self._loop_timing(now)
         if s is not None and core.mode != "auto":
             self.end(self._why_stopped(s), now)
             return
@@ -417,6 +666,7 @@ class SessionRecorder:
             if n > 0 and self._on():
                 row = self.row(now)
                 row["_ts"] = now
+                row["loop"] = self._take_loop_stats()
                 self._pre_rows.append(row)
                 while len(self._pre_rows) > n:
                     self._pre_rows.popleft()
@@ -425,6 +675,10 @@ class SessionRecorder:
             return
         row = self.row(now)
         row["t"] = round(now - s.t0, 3)
+        row["loop"] = loop = self._take_loop_stats()
+        h = s.health
+        h["loop_dt_ms_max"] = max(h["loop_dt_ms_max"], loop["dt_max"] or 0.0)
+        h["loop_work_ms_max"] = max(h["loop_work_ms_max"], loop["work_max"] or 0.0)
         s.stats.add(row, dt, float(_cfg(core.cfg, "car_speed_mps", 0.5)))
         if row["state"] != s.state:
             if s.state is not None:
@@ -527,6 +781,13 @@ class SessionRecorder:
             row["obstacle"]["sonic_cm"] = _r(sonic.reading_cm(now), 0) if sonic is not None else None
         except Exception:
             pass
+        # [T] smart tracking (car/tracking.py): speed mode, lost-line recovery, rival lines, corner, head request
+        trk = getattr(getattr(c, "models", None), "tracking", None)
+        if trk is not None and c.mode == "auto":
+            try:
+                row["track"] = trk.log_row(getattr(c, "vector", 0.0))
+            except Exception:
+                pass
         for key in ("vodo", "gaze"):
             v = _probe(getattr(c, key, None))
             if v is not None:
@@ -566,11 +827,28 @@ class SessionRecorder:
     def close(self, timeout=5.0):
         if self._cur is not None:
             self.end("shutdown")
-        self.flush(timeout)
+        if not self.flush(timeout):
+            # the writer is stuck (SD card): at least push what is buffered in the text files to the disk
+            with self._lock:
+                pending = list(self._pending)
+            for s in pending:
+                for f in list(s.files.values()):
+                    try:
+                        f.flush()
+                    except (OSError, ValueError):
+                        pass
         self._alive = False
         self._wake.set()
 
     def _run(self):
+        if not self._recovered:
+            self._recovered = True
+            with self._lock:
+                busy = {s.name for s in self._pending}
+            try:
+                recover_unfinished(self.root, busy)
+            except Exception as e:      # never stops the recording
+                print("session recovery error:", repr(e))
         while self._alive:
             with self._lock:
                 pending = list(self._pending)
@@ -606,6 +884,9 @@ class SessionRecorder:
                 f.write(_dumps(obj) + "\n")
             n += 1
         busy = busy or n > 0
+        if now - s.last_sys >= SYSTEM_S and s.stopped is None and "system" in s.files:
+            s.last_sys = now
+            self._system_line(s, now)
         for _ in range(2):              # a couple of frames per pass, so the lines never wait long
             if not s.frames:
                 break
@@ -613,10 +894,18 @@ class SessionRecorder:
             s.cap = max(FRAME_QUEUE, s.cap - 1)
             self._write_frame(s, ts, frame, res, hud)
             busy = True
-        if now - s.last_flush > 1.0:
+        if n or now - s.last_flush > 1.0:
+            # every pass that wrote something: a crash / kill loses at most a fraction of a second
             s.last_flush = now
             for f in s.files.values():
                 f.flush()
+            if now - s.last_fsync >= FSYNC_S:          # ... and a power cut at most FSYNC_S seconds
+                s.last_fsync = now
+                for f in s.files.values():
+                    try:
+                        os.fsync(f.fileno())
+                    except (OSError, ValueError):
+                        pass
         if s.closing and not s.lines and not s.frames:
             self._finish(s)
             busy = True
@@ -629,11 +918,31 @@ class SessionRecorder:
             self._versions = _versions()
         s.meta["versions"] = self._versions
         self._check_disk(s)
-        with open(os.path.join(s.folder, "meta.json"), "w", encoding="utf-8") as f:
-            json.dump(s.meta, f, indent=1, default=_jsonable)
-        s.files = {"telemetry": open(os.path.join(s.folder, "telemetry.jsonl"), "w", encoding="utf-8"),
-                   "events": open(os.path.join(s.folder, "events.jsonl"), "w", encoding="utf-8")}
-        self._cleanup()
+        _write_json(os.path.join(s.folder, "meta.json"), s.meta)        # first, atomically: "state": "recording"
+        kinds = ["telemetry", "events", "system"] + (["detector"] if s.meta.get("detector_log") else [])
+        s.files = {k: open(os.path.join(s.folder, f"{k}.jsonl"), "w", encoding="utf-8") for k in kinds}
+        # (old sessions are deleted when this one is finished, not now: deleting big folders on an SD card can take
+        # seconds, and nothing of this session would be written meanwhile)
+
+    def _system_line(self, s, now):
+        """Every SYSTEM_S: the Pi's health and the recorder's own queues (why frames were dropped)."""
+        try:
+            from .sysinfo import sample
+            row = sample()
+        except Exception as e:
+            row = {"error": repr(e)}
+        row.update(t=round(now - s.t0, 3), free_mb=_r(self.free_mb, 0),
+                   queue={"lines": len(s.lines), "frames": len(s.frames)},
+                   dropped={"frames": s.frames_dropped, "lines": s.lines_dropped, "detector": s.det_dropped})
+        h = s.health
+        if row.get("cpu_c") is not None:
+            h["cpu_c_max"] = row["cpu_c"] if h["cpu_c_max"] is None else max(h["cpu_c_max"], row["cpu_c"])
+        for flag in row.get("flags") or []:
+            if flag not in h["throttle_flags"]:
+                h["throttle_flags"].append(flag)
+                s.lines.append(("events", {"t": row["t"], "kind": "system", "level": "warn",
+                                           "text": f"Raspberry Pi: {flag} (CPU {row.get('cpu_c')} C)"}))
+        s.files["system"].write(_dumps(row) + "\n")
 
     def _check_disk(self, s):
         free = free_mb(self.root)
@@ -681,8 +990,8 @@ class SessionRecorder:
         for kind, img in imgs.items():
             w = s.writers.get(kind)
             if w is None:
-                w = cv2.VideoWriter(os.path.join(s.folder, f"{kind}.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), s.fps, s.vsize)
-                if not w.isOpened():
+                w = self._open_video(s, kind)
+                if w is None:
                     s.video_stop = "videos stopped: cannot open the video writer"
                     return
                 s.writers[kind] = w
@@ -693,6 +1002,24 @@ class SessionRecorder:
             for _ in range(repeat):
                 w.write(img)
         s.vframes += repeat
+
+    def _open_video(self, s, kind):
+        """The first container / codec that works here (AVI + MPEG-4 survives a crash, see the module doc)."""
+        formats = [s.vfmt] if s.vfmt else list(VIDEO_FORMATS)
+        for ext, fourcc in formats:
+            path = os.path.join(s.folder, kind + ext)
+            w = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*fourcc), s.fps, s.vsize)
+            if w.isOpened():
+                if s.vfmt is None:
+                    s.vfmt = (ext, fourcc)
+                    s.meta["video_format"] = {"ext": ext, "fourcc": fourcc}
+                return w
+            w.release()
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return None
 
     def _overlay(self, s, frame, res, hud):
         img = None
@@ -729,29 +1056,33 @@ class SessionRecorder:
                    "frames_in": s.frames_in, "frames_written": s.frames_written, "frames_dropped": s.frames_dropped,
                    "video_frames": s.vframes, "video_t0_s": s.meta.get("video_t0_s"), "fps": s.fps,
                    "telemetry_dropped": s.lines_dropped, "video_note": s.video_stop, "note": s.stopped,
-                   "min_free_mb": _r(s.min_free_mb, 0)}
+                   "min_free_mb": _r(s.min_free_mb, 0),
+                   "detector_rows": s.det_rows, "detector_dropped": s.det_dropped,
+                   "video_format": s.meta.get("video_format"), "health": s.health, "format": FORMAT_VERSION}
         summary.update(s.stats.as_dict())
-        try:
-            if s.opened:
-                with open(os.path.join(s.folder, "summary.json"), "w", encoding="utf-8") as f:
-                    json.dump(summary, f, indent=1, default=_jsonable)
-                with open(os.path.join(s.folder, "meta.json"), "w", encoding="utf-8") as f:
-                    json.dump(s.meta, f, indent=1, default=_jsonable)      # now with video_t0_s
-        except OSError as e:
-            print("session summary error:", repr(e))
         for f in s.files.values():
             try:
+                f.flush()
+                os.fsync(f.fileno())
                 f.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
         s.files = {}
-        with self._lock:
-            if s in self._pending:
-                self._pending.remove(s)
+        try:
+            if s.opened:
+                _write_json(os.path.join(s.folder, "summary.json"), summary)
+                s.meta["state"] = "finished"
+                _write_json(os.path.join(s.folder, "meta.json"), s.meta)      # now with video_t0_s, finished
+        except OSError as e:
+            print("session summary error:", repr(e))
         self.last = {k: summary[k] for k in ("name", "duration_s", "end_reason", "end_text", "mean_speed_pct",
                                              "max_abs_offset_cm", "frames_dropped")}
         self.finished += 1
         self._cleanup()
+        # only now is this session "done": flush() must not return before the old sessions are pruned
+        with self._lock:
+            if s in self._pending:
+                self._pending.remove(s)
 
     def _cleanup(self):
         """Delete the oldest finished sessions beyond session_keep."""
@@ -808,6 +1139,89 @@ def _read_json(path):
         return None
 
 
+def _read_jsonl(path):
+    rows = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:          # the last line cut by the crash
+                        pass
+    except OSError:
+        pass
+    return rows
+
+
+def _count_frames(path, max_mb=60):
+    if path is None or os.path.getsize(path) > max_mb * 1e6:
+        return None
+    cap = cv2.VideoCapture(path)
+    n = 0
+    while cap.grab():
+        n += 1
+    cap.release()
+    return n
+
+
+UNFINISHED_TEXT = "not finished: the program stopped while recording (killed, crashed or power cut)"
+
+
+def recover_unfinished(root, exclude=()):
+    """Sessions an earlier run of the program left without summary.json (crash, kill, power cut): give them a
+    summary computed from what was saved (end_reason "unfinished") and mark their meta.json. Returns their names."""
+    try:
+        names = sorted(n for n in os.listdir(root) if NAME_RE.match(n) and os.path.isdir(os.path.join(root, n)))
+    except OSError:
+        return []
+    done = []
+    for name in names:
+        folder = os.path.join(root, name)
+        if name in exclude or os.path.exists(os.path.join(folder, "summary.json")):
+            continue
+        meta = _read_json(os.path.join(folder, "meta.json")) or {}
+        rows = _read_jsonl(os.path.join(folder, "telemetry.jsonl"))
+        events = _read_jsonl(os.path.join(folder, "events.jsonl"))
+        stats = _Stats()
+        prev = None
+        car_mps = float((meta.get("config") or {}).get("car_speed_mps", 0.5) or 0.5)
+        for row in rows:
+            t = row.get("t")
+            if t is None or t < 0:
+                continue
+            stats.add(row, 0.05 if prev is None else min(max(t - prev, 0.0), 0.5), car_mps)
+            prev = t
+        last_t = max([r.get("t", 0) or 0 for r in rows] + [e.get("t", 0) or 0 for e in events] + [0])
+        files = {}
+        try:
+            for e in os.scandir(folder):
+                if e.is_file():
+                    files[e.name] = e.stat().st_size
+        except OSError:
+            pass
+        summary = {"name": name, "start": meta.get("start") or name[:15], "model": meta.get("model"),
+                   "safety": meta.get("safety"), "duration_s": _r(last_t, 3) if rows or events else None,
+                   "end_reason": "unfinished", "end_text": UNFINISHED_TEXT,
+                   "recovered_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "files": files,
+                   "video_frames_readable": {k: _count_frames(video_file(folder, k)) for k in ("raw", "overlay")
+                                             if video_file(folder, k)},
+                   "fps": meta.get("fps"), "video_t0_s": meta.get("video_t0_s"),
+                   "note": "telemetry / events kept up to the crash" if rows or events else
+                           "nothing was saved: the program stopped before the first write"}
+        summary.update(stats.as_dict())
+        try:
+            _write_json(os.path.join(folder, "summary.json"), summary)
+            if meta:
+                meta["state"] = "unfinished"
+                _write_json(os.path.join(folder, "meta.json"), meta)
+            done.append(name)
+        except OSError as e:
+            print("session recovery error:", name, repr(e))
+    return done
+
+
 def describe(root, name, active=None):
     folder = os.path.join(root, name)
     summ = _read_json(os.path.join(folder, "summary.json"))
@@ -826,8 +1240,8 @@ def describe(root, name, active=None):
         d.update({k: summ.get(k) for k in ("duration_s", "end_reason", "end_text", "mean_speed_pct", "max_speed_pct",
                                            "max_abs_offset_cm", "time_searching_s", "frames_dropped", "distance_m_est")})
     else:
-        d["end_reason"] = "recording" if d["active"] else "incomplete"
-        d["end_text"] = "recording now" if d["active"] else "not finished (power cut or crash?)"
+        d["end_reason"] = "recording" if d["active"] else "unfinished"
+        d["end_text"] = "recording now" if d["active"] else UNFINISHED_TEXT
     return d
 
 

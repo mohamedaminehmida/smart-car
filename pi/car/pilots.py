@@ -33,6 +33,7 @@ import numpy as np
 from .controller import AutoOutput, PathFollower, _curvature_profile, clamp
 from .linemap import LineMap, arc, tangents, to_frame
 from .safety import CfgView, safety_profile
+from .tracking import attach
 
 MODEL_NAMES = ("hybrid", "predictive", "stanley", "pursuit", "cautious")
 DEFAULT_MODEL = "hybrid"
@@ -83,9 +84,13 @@ class MapPilot:
 
     def __init__(self, linemap=None):
         self.map = linemap if linemap is not None else LineMap()
+        self.tracking = attach(self.map)     # [T] hypotheses, lost-line recovery, sharp corners (car/tracking.py)
+        self.track_cap = None
         self.v_limit = None
         self.limit_reason = ""
         self._reset_own()
+
+    v_now = property(lambda self: self.map.odo.v_now)    # (the gaze controller reads the speed here)
 
     # -- life cycle ---------------------------------------------------------------------------------------------
     def _reset_own(self):
@@ -104,6 +109,7 @@ class MapPilot:
     def reset(self):
         """Autopilot engaged: forget everything (the shared map too)."""
         self.map.reset()
+        self.tracking.reset()
         self._reset_own()
 
     def activate(self, prev, now=None):
@@ -134,11 +140,15 @@ class MapPilot:
     def update(self, res, cfg, now, dt, nitro=False):
         t0 = time.perf_counter()
         prof = self.prof = self.profile(cfg)
-        self.status = self.map.ingest(res, cfg, prof, now)
+        trk = self.tracking
+        res = trk.pre(self, res, cfg, prof, now, dt)             # [T] which candidate of the frame goes to the map
+        self.status = trk.after_ingest(self, self.map.ingest(res, cfg, prof, now), cfg, prof, now)
         self.map.tick(dt)
         self.map.prune(now, prof)
         self.shift = self.map.shift
+        self.track_cap = trk.speed_cap(res, cfg, prof)
         out = self._step(res, cfg, prof, now, dt, nitro)
+        out = trk.post(self, out, res, cfg, prof, now, dt)       # [T] recovery, sharp corners, smooth guide mode
         self.conf_last = self.confidence()
         self.cpu_ms = 0.9 * self.cpu_ms + 0.1 * (time.perf_counter() - t0) * 1000.0
         if out.plan:
@@ -245,6 +255,8 @@ class MapPilot:
                 cands["known line"] = math.sqrt(2.0 * prof.brake * max(known - 0.05, 0.0)) + 0.05
             if self.v_limit is not None:
                 cands[self.limit_reason or "obstacle"] = max(float(self.v_limit), 0.0)
+            if self.track_cap is not None:          # [T] blurred picture, undecided hypotheses, sharp corner, rejoin
+                cands[self.track_cap[1]] = max(float(self.track_cap[0]), 0.0)
         limit = min(cands, key=cands.get)
         v = cands[limit]
         factor, why = 1.0, ""
@@ -318,6 +330,7 @@ class PursuitModel(PathFollower):
 
     def __init__(self, linemap=None):
         self.map = linemap if linemap is not None else LineMap()
+        self.tracking = attach(self.map)     # [T] shared with the other models of the same map
         self.prof = None
         self.status = ""
         self.cpu_ms = 0.0
@@ -333,6 +346,7 @@ class PursuitModel(PathFollower):
     def reset(self):
         PathFollower.reset(self)
         self.map.reset()
+        self.tracking.reset()
 
     def activate(self, prev, now=None):
         PathFollower.reset(self)                 # own following state only: the map and odometry are kept
@@ -370,10 +384,17 @@ class PursuitModel(PathFollower):
         self.GATE_BASE, self.GATE_PER_S = prof.gate_base, prof.gate_per_s
         self.REJECTS_BEFORE_RELOCK, self.BRAKE_DECEL = prof.relock_rejects, prof.brake
         self.CONF_FLOOR, self.MEMORY_FACTOR = prof.unsure_floor, prof.memory_factor
-        self.status = self.map.ingest(res, cfg, prof, now)      # the shared map (expected line, other models)
+        trk = self.tracking
+        res = trk.pre(self, res, cfg, prof, now, dt)             # [T] which candidate of the frame is the line
+        self.status = trk.after_ingest(self, self.map.ingest(res, cfg, prof, now), cfg, prof, now)   # the shared map
         self.map.tick(dt)
         self.map.prune(now, prof)
+        cap, ext = trk.speed_cap(res, cfg, prof), (self.v_limit, self.limit_reason)
+        if cap is not None and (self.v_limit is None or cap[0] < float(self.v_limit)):
+            self.v_limit, self.limit_reason = cap           # [T] this layer's limit, like an obstacle's (this tick only)
         out = PathFollower.update(self, res, CfgView(cfg, prof), now, dt, nitro)
+        self.v_limit, self.limit_reason = ext
+        out = trk.post(self, out, res, cfg, prof, now, dt)       # [T] recovery, sharp corners, smooth guide mode
         self.conf_last = self.confidence()
         self.cpu_ms = 0.9 * self.cpu_ms + 0.1 * (time.perf_counter() - t0) * 1000.0
         if out.plan:
@@ -786,6 +807,7 @@ class ModelBank:
 
     def __init__(self, default=DEFAULT_MODEL):
         self.map = LineMap()
+        self.tracking = attach(self.map)     # [T] one tracking layer for all the models
         self.models = {name: cls(self.map) for name, cls in MODELS.items()}
         self.name = default if default in self.models else DEFAULT_MODEL
         self.active = self.models[self.name]
@@ -825,7 +847,11 @@ class ModelBank:
             return {}
         return {"model": chosen, "active": self.name, "models": list(MODEL_NAMES), "safety": round(prof.pct),
                 "cruise": round(prof.cruise_pct, 1), "v": round(prof.cruise_mps, 2),
-                "conf": round(float(getattr(self.active, "conf_last", 0.0)), 2)}   # (computed on the control thread)
+                "conf": round(float(getattr(self.active, "conf_last", 0.0)), 2),   # (computed on the control thread)
+                # [T] speed mode: the mode, whether the user's own speed overrides it, the recommended guide pace
+                "mode": prof.mode, "override": bool(prof.override), "modes": ["guide", "normal", "race"],
+                "guide_v": round(float(cfg["guide_speed_mps"]), 2), "vmax": round(float(cfg["car_speed_mps"]), 2),
+                "override_v": round(float(cfg["speed_override_mps"]), 2)}
 
     # -- the pilot interface, forwarded ----------------------------------------------------------------------
     def reset(self):

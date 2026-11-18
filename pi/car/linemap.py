@@ -34,6 +34,8 @@ from collections import deque
 
 import numpy as np
 
+from .drive import vectored_yaw_gain
+
 STEP = 0.02               # m between map nodes
 BEHIND_KEEP = 0.30        # m behind the turning point: older nodes are dropped
 MAX_NODES = 220
@@ -178,6 +180,8 @@ class Odometry:
         v_meas, moving, _ = m
         if moving is False and v_meas < 0.03:
             return 0.0                  # the wheels are commanded but the car does not move (static friction)
+        if v_cmd < -1e-6:               # [T] reversing (lost-line recovery): the camera measures a speed, not a sign
+            return -abs(v_meas)
         if v_cmd > 0.05 and moving is not False:
             ratio = clamp(v_meas / v_cmd, 0.5, 1.5)
             self.scale += 0.03 * (ratio - self.scale)
@@ -195,6 +199,8 @@ class Odometry:
         if cfg["steer_mode"] == "servo":
             wheelbase = max(float(cfg["wheelbase_cm"]) / 100.0, 0.05)
             omega = v * math.tan(steer * math.radians(float(cfg["steer_max_deg"]))) / wheelbase
+            if left_pct != right_pct:   # [T] wheels driven harder apart than the bend needs: the car turns tighter
+                omega *= vectored_yaw_gain(left_pct, right_pct, steer, cfg)
         else:
             track = float(cfg["track_width_cm"]) / 100.0
             k = v / self.v_cmd if abs(self.v_cmd) > 1e-6 else self.scale    # same correction as the speed
@@ -224,6 +230,10 @@ class LineMap:
 
     def __init__(self, odometry=None):
         self.odo = odometry or Odometry()
+        # [T] strict = the smart tracking layer (car/tracking.py) is in charge of every change of line: once a line
+        # has been locked, a detection that disagrees with the map is never taken over by a simple count of
+        # rejected frames; it becomes a hypothesis that must earn it with evidence (Tracking.adopt / graft).
+        self.strict = False
         self.reset()
 
     # ---------------------------------------------------------------------------------------------- state
@@ -248,6 +258,8 @@ class LineMap:
         self.tail_any = 0.0
         self._dist_ingest = 0.0          # odometry distance at the last accepted detection
         self.stats = {"accepted": 0, "rejected": 0, "stubs": 0, "relocks": 0, "trimmed": 0}
+        self.locked_once = False         # [T] a line has been locked since the reset
+        self.judged = None               # [T] details of the last verdict: dict(verdict, dev, trim, Dw, length)
 
     @property
     def now(self):
@@ -325,6 +337,8 @@ class LineMap:
 
         age = res.ts - self.t_seen if self.t_seen is not None else 99.0
         verdict, dev, trim = self._judge(Dw, length, stub, age, prof)
+        self.judged = {"verdict": verdict, "dev": dev, "trim": trim, "Dw": Dw, "length": length,
+                       "frame_id": res.frame_id}
         if verdict == "rejected":
             self.rejects += 1
             self.stats["rejected"] += 1
@@ -354,9 +368,13 @@ class LineMap:
 
     def _judge(self, Dw, length, stub, age, prof):
         """accepted / relock / rejected, the median deviation from the map, and where to cut a wandering tail."""
-        if self.empty() or age > 0.6:
+        if self.empty() or (age > 0.6 and not self.strict):
             ok = length >= MIN_FIRST_LOCK and not stub
+            if self.strict and self.locked_once:
+                ok = False               # [T] the memory has faded: a new line must earn it (hypotheses)
             return ("relock" if ok else "rejected"), None, None
+        age = min(age, 0.25 if self.strict else 0.6)     # [T] strict: compared even after a long stop, and a stale
+        #                                                  map does not open the gate wide (reflections near it)
         M = self.P
         d2 = ((Dw[:, None, :] - M[None, :, :]) ** 2).sum(-1)
         i = d2.argmin(1)
@@ -372,6 +390,12 @@ class LineMap:
         if probe.sum() < 2:
             if stub:
                 return "rejected", None, None
+            if self.strict:
+                # [T] no overlap with the map: accepted only where the map (or its prediction) leads to it
+                ext = predict_from(M[-12:], 0.40)
+                ref = np.vstack([M[-1:], ext]) if len(ext) else M[-1:]
+                near = np.sqrt(((Dw[:8, None, :] - ref[None, :, :]) ** 2).sum(-1)).min()
+                return ("accepted" if length >= MIN_FIRST_LOCK and near <= 0.12 else "rejected"), None, None
             return ("accepted" if length >= MIN_FIRST_LOCK or not self.recent(0.3) else "rejected"), None, None
         dev = float(np.median(dev_pt[probe]))
         if dev <= (0.5 if stub else 1.0) * gate:
@@ -386,7 +410,7 @@ class LineMap:
                         trim -= 1
                     break
             return "accepted", dev, trim
-        if stub:
+        if stub or self.strict:          # [T] strict: the hypothesis tracker decides when another line takes over
             return "rejected", dev, None
         if not self.recent(0.25):        # already driving from memory: the memory is the weaker evidence now
             ok = self.rejects >= 2 and length >= MIN_FIRST_LOCK
@@ -401,6 +425,7 @@ class LineMap:
     def _merge(self, Dw, c_new, res, relock, end_in_view, now, prof, stub=False):
         t_obs = now
         self.tail_conf = self.tail_any = 0.0
+        self.locked_once = True
         if self.empty():
             self.P, self.C = Dw, c_new
             self.T, self.N = np.full(len(Dw), t_obs), np.ones(len(Dw))
@@ -411,6 +436,14 @@ class LineMap:
         # map nodes behind the detection (the blind zone under the car): a prefix of the ordered map
         behind = ((M - Dw[0]) @ t0) < -0.002
         n_pre = int(np.argmin(behind)) if not behind.all() else len(M)
+        if self.strict:
+            # [T] by the ORDER of the route when the detection starts on it: beyond a corner sharper than 90 deg
+            # (the head looks into the exit) the first leg is not "behind" the detection's own direction, and it
+            # was dropped although the car is still on it
+            j0 = int(np.argmin(((M - Dw[0]) ** 2).sum(1)))
+            if math.hypot(*(M[j0] - Dw[0])) < 0.05:
+                tm = tangents(M)[j0]
+                n_pre = j0 if float((M[j0] - Dw[0]) @ tm) >= -0.002 else j0 + 1
         # (when the car is slow it moves a few mm per frame: thin the kept part to ~2 cm spacing)
         keep_pre = np.zeros(len(M), bool)
         last = Dw[0]
@@ -480,6 +513,72 @@ class LineMap:
         # kept nodes carry their decayed confidence, stamped now so that it is not decayed twice
         self.T = np.full(len(self.C), t_obs)
         self.N = np.r_[self.N[pre], Nf, self.N[tail]]
+
+    # ------------------------------------------------------------------------- [T] hypotheses (car/tracking.py)
+    def adopt(self, Dw, conf, now, prof, seen=1, ts=None):
+        """A rival line has won: it replaces the map (the part behind the car is kept if it joins the new line)."""
+        Dw = np.asarray(Dw, np.float64).reshape(-1, 2)
+        if len(Dw) < 2:
+            return False
+        c = np.full(len(Dw), float(conf))
+        self._merge(Dw, c, None, True, None, now, prof)
+        self.N[-len(Dw):] = max(int(seen), 1)
+        self._accepted_by_evidence(now, ts)
+        return True
+
+    def graft(self, Dw, conf, now, prof, seen=1, ts=None):
+        """A branch has won over the map's own continuation: the map is cut where the branch leaves it and the
+        branch is attached there (what lies before, under and behind the car, is kept)."""
+        Dw = np.asarray(Dw, np.float64).reshape(-1, 2)
+        if len(Dw) < 2 or self.empty():
+            return self.adopt(Dw, conf, now, prof, seen, ts)
+        k = int(np.argmin(((self.P - Dw[0]) ** 2).sum(1)))
+        if math.hypot(*(self.P[k] - Dw[0])) > 0.10:
+            return self.adopt(Dw, conf, now, prof, seen, ts)
+        C = self.conf_now(now, prof.forget_s)
+        n = len(Dw) - 1
+        self.P = np.vstack([self.P[:k + 1], Dw[1:]])
+        self.C = np.r_[C[:k + 1], np.full(n, float(conf))]
+        self.T = np.full(len(self.C), now)
+        self.N = np.r_[self.N[:k + 1], np.full(n, max(int(seen), 1))]
+        self.tail_conf = self.tail_any = 0.0
+        self._accepted_by_evidence(now, ts)
+        return True
+
+    def _accepted_by_evidence(self, now, ts=None):
+        self.rejects = 0
+        self.now_seen = now
+        self.t_seen = now if ts is None else ts
+        self._dist_ingest = self.odo.distance
+        self.end_frames = 0
+        self.status = "relock"
+        self.stats["relocks"] += 1
+        if self.last is not None:
+            self.last = dict(self.last, end_in_view=None)
+
+    def erode_unseen(self, Dw, factor=0.7, max_seen=1, gate=0.04):
+        """[T] Remembered nodes the camera is looking at but does NOT see lose confidence quickly when they were
+        only seen once (a tail accepted from one frame: a reflection, a tracer slip). `Dw`: the detection just
+        accepted (odometry frame). Nodes seen again keep to the normal, slow forgetting; so do nodes near the edge
+        of the picture (the detector may miss them there). Returns how many nodes were eroded."""
+        if self.empty() or len(Dw) < 2 or self.cam is None:
+            return 0
+        Pc = to_frame(self.P, self.odo.pose)
+        z_near, z_far, half, yaw = self.cam
+        X, Z = Pc[:, 0], Pc[:, 1] - self.shift
+        c, s = math.cos(yaw), math.sin(yaw)
+        Xc, Zc = X * c - Z * s, X * s + Z * c
+        vis = (Zc > z_near + 0.04) & (Zc < z_far - 0.10) & (np.abs(Xc) < 0.7 * Zc * math.tan(half)) \
+            & (self.N <= max_seen)
+        if not vis.any():
+            return 0
+        idx = np.nonzero(vis)[0]
+        d = np.sqrt(((self.P[idx][:, None, :] - Dw[None, :, :]) ** 2).sum(-1)).min(1)
+        # only between the car and the far end of what was detected (beyond, the detector may simply not reach)
+        far = float(np.hypot(*(to_frame(Dw, self.odo.pose)).T).max())
+        hit = idx[(d > gate) & (np.hypot(Pc[idx, 0], Pc[idx, 1]) < far)]
+        self.C[hit] *= factor
+        return int(len(hit))
 
     def prune(self, now, prof):
         """Forget what is far behind the car, and what has faded."""

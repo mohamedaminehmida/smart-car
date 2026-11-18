@@ -39,6 +39,7 @@ class AutoOutput:
     state: str        # follow | search | lost | end
     stop: bool = False
     plan: dict = field(default_factory=dict)   # what the planner decided (for the UI)
+    vector: float = 0.0   # [T] extra rear-wheel torque vectoring 0..1 (sharp-corner manoeuvre, drive.vector_torque)
 
 
 class SteeringController:

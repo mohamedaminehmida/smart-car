@@ -195,7 +195,7 @@ def test_every_model_keeps_the_plan_keys_of_the_contract(tmp_path, name):
 
 @pytest.mark.parametrize("name", MODEL_NAMES)
 def test_every_model_obeys_an_obstacle_limit_and_stops_when_lost(tmp_path, name):
-    cfg = cfg_of(tmp_path, steer_mode="servo", lost_stop_s=1.0)
+    cfg = cfg_of(tmp_path, steer_mode="servo", lost_stop_s=1.0, recover_enabled=False)   # ([T] recovery: test_tracking)
     p = MODELS[name]()
     for k in range(5):
         out = p.update(traced(straight_pts(), fid=k, ts=0.05 * k), cfg, 0.05 * k + 0.01, 0.02)

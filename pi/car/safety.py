@@ -27,6 +27,18 @@ continuous and monotonic.
 | "stop and look" below confidence (look_conf, cautious model) | - | 0.25      | 0.35 | 0.50          |
 
 `nitro` still bypasses the speed plan (it is the driver's explicit request).
+
+Speed modes ([T], round 4, Param `drive_profile`), applied on top of the knob by the same `safety_profile()`, so every
+model, the speed plan and the UI see ONE set of effective values:
+
+| mode   | cruise speed                                   | dynamics                                                        |
+|--------|------------------------------------------------|-----------------------------------------------------------------|
+| guide  | `guide_speed_mps` (walking pace, 0.35 m/s)     | accel <= 0.30, planned braking <= 0.50, sideways <= 0.60 m/s2, jerk limit 1.5 m/s3 (smooth starts and stops), slower on memory |
+| normal | Autopilot cruise x the knob (the table above)  | the table above                                                 |
+| race   | 100 % power x (knob factor / 1.30): 100 % at 0, 77 % at 50, 35 % at 100 % safe | sideways x 2.0, planned braking x 1.8, accel x 2.2, stop-within-view braking x 1.6 |
+
+`speed_override_mps` > 0 replaces the cruise speed of any mode (the user's explicit choice); the bends, the braking
+distance within the seen line, the detection confidence and the obstacles still apply, in every mode.
 """
 from dataclasses import asdict, dataclass
 
@@ -75,12 +87,16 @@ class SafetyProfile:
     predict_m: float
     forget_s: float
     look_conf: float
+    mode: str = "normal"    # [T] speed mode (drive_profile)
+    jerk: float = 0.0       # m/s3, 0 = no jerk limit (guide mode: smooth starts and stops)
+    override: bool = False  # the cruise speed is the user's speed_override_mps
 
     def summary(self):
         """The few numbers worth showing in the UI / logs (rounded)."""
         return {"pct": round(self.pct), "cruise": round(self.cruise_pct, 1), "v": round(self.cruise_mps, 2),
                 "lat": round(self.lat_accel, 2), "min_conf": round(self.min_conf, 2),
-                "memory_s": round(self.memory_s, 2), "gate_cm": round(self.gate_base * 100, 1)}
+                "memory_s": round(self.memory_s, 2), "gate_cm": round(self.gate_base * 100, 1),
+                "mode": self.mode + ("*" if self.override else "")}
 
     def as_dict(self):
         return asdict(self)
@@ -112,7 +128,48 @@ def safety_profile(cfg, safety=None):
     out["min_conf"] = min(max(out["min_conf"], 0.05), 0.9)
     out["cruise_pct"] = min(max(out["cruise_pct"], float(cfg["min_drive"])), 100.0)
     out["cruise_mps"] = out["cruise_pct"] / 100.0 * float(cfg["car_speed_mps"])
+    _apply_drive_profile(out, cfg, _interp(*TABLE["cruise_pct"][:3], s))
     return SafetyProfile(pct=pct, **out)
+
+
+DRIVE_PROFILES = ("guide", "normal", "race")
+GUIDE_LIMITS = {"accel": 0.30, "decel": 0.50, "lat_accel": 0.60, "memory_factor": 0.60}   # upper bounds, guide mode
+GUIDE_JERK = 1.5                                                                           # m/s3
+RACE_GAINS = {"lat_accel": 2.0, "decel": 1.8, "accel": 2.2, "brake": 1.6}                  # multipliers, race mode
+
+
+def _opt(cfg, key, default):
+    try:
+        return cfg[key]
+    except KeyError:
+        return default
+
+
+def _apply_drive_profile(out, cfg, knob_factor):
+    """[T] speed modes on top of the knob's values (see the module docstring). `knob_factor`: the knob's cruise
+    factor (1.30 fast .. 1 .. 0.45 safe), which still scales the race speed."""
+    mode = _opt(cfg, "drive_profile", "normal")
+    vmax = float(cfg["car_speed_mps"])
+    lo = float(cfg["min_drive"])
+    v = None
+    if mode == "guide":
+        v = float(_opt(cfg, "guide_speed_mps", 0.35))
+        for k, top in GUIDE_LIMITS.items():
+            out[k] = min(out[k], top)
+        out["jerk"] = GUIDE_JERK
+    elif mode == "race":
+        v = vmax * knob_factor / TABLE["cruise_pct"][0]
+        for k, g in RACE_GAINS.items():
+            out[k] = out[k] * g
+    else:
+        mode = "normal"
+    over = float(_opt(cfg, "speed_override_mps", 0.0) or 0.0)
+    if over > 0.0:
+        v, out["override"] = over, True
+    if v is not None:
+        out["cruise_pct"] = min(max(v / max(vmax, 1e-6) * 100.0, lo), 100.0)
+        out["cruise_mps"] = out["cruise_pct"] / 100.0 * vmax
+    out["mode"] = mode
 
 
 class CfgView:

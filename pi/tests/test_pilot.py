@@ -100,6 +100,8 @@ def _tape_scene(tmp_path, width_m, calibrated):
     cfg = Config(str(tmp_path / "w.json"))
     cfg.set("vision_mode", "tape")
     cfg.set("cam_calibrated", calibrated)
+    cfg.set("cam_calib_done", 1 if calibrated else 0)     # [P] round 4: the width check is strict only once the
+    #                                                       calibration wizard has run (Perception.geometry_trusted)
     img = W.render(W.straight(), (0.0, 0.0, 0.0), False, np.random.default_rng(0), tape=width_m)
     return Perception(cfg).process(img, 0.0, 0)
 

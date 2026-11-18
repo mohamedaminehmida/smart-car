@@ -44,6 +44,8 @@ class CameraModel:
     z_m: float = 0.0
     lens_x_m: float = 0.0       # lens position in the car frame (head lever arm): it moves when the head turns,
     lens_z_m: float = 0.0       # while the car frame (and every output) stays put
+    roll_deg: float = 0.0       # camera rolled about its optical axis (+ = clockwise seen from behind: its right
+                                # side is lower). Small, from how the camera sits on its bracket ([G] calibration)
 
     # ------------------------------------------------------------------ intrinsics
     @property
@@ -78,6 +80,10 @@ class CameraModel:
         Rp = np.array([[1, 0, 0],
                        [0, -math.cos(p), -math.sin(p)],
                        [0, -math.sin(p), math.cos(p)]])
+        if self.roll_deg:
+            r = math.radians(self.roll_deg)
+            Rr = np.array([[math.cos(r), math.sin(r), 0], [-math.sin(r), math.cos(r), 0], [0, 0, 1]])
+            return Rr @ Rp @ Ry
         return Rp @ Ry
 
     def C(self) -> np.ndarray:
@@ -138,8 +144,16 @@ class CameraModel:
             + R[2, 2] * (np.asarray(Z, float) + self.z_m - C[2])
 
     def horizon_v(self) -> float:
-        """Image row of the horizon (pixels above it never touch the floor)."""
-        return self.cy - self.fy * math.tan(math.radians(self.pitch_deg))
+        """Image row of the horizon at the middle column (pixels above it never touch the floor). With a rolled
+        camera the horizon is slanted: see horizon_line()."""
+        return self.cy - self.fy * math.tan(math.radians(self.pitch_deg)) / math.cos(math.radians(self.roll_deg))
+
+    def horizon_line(self):
+        """The horizon as an image line (a, b, c) with a u + b v + c = 0, normalised (a^2 + b^2 = 1), b > 0:
+        a u + b v + c > 0 for pixels BELOW the horizon (floor side)."""
+        l = np.linalg.inv(self.K()).T @ self.R() @ np.array([0.0, 1.0, 0.0])      # image of the plane at infinity's Y=0
+        l = l / math.hypot(l[0], l[1])
+        return tuple(float(x) for x in (-l if l[1] < 0 else l))
 
     # ------------------------------------------------------------------ bird's-eye view
     def birdseye_homography(self, x_range=(-0.5, 0.5), z_range=(0.15, 1.5), px_per_m=200):

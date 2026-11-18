@@ -17,6 +17,74 @@ try { marksOn = localStorage.getItem("marksOn") === "1"; } catch (e) {}
 try { for (const id of ["cD1", "cD2"]) { const v = localStorage.getItem(id); if (v) $(id).value = v; } } catch (e) {}
 
 const dlg = $("calibDlg");
+/* [G] three ways to calibrate: "smart" (automatic, the normal one), "remount" (camera taken off and put back),
+   "manual" (the seven older steps below). */
+let mode = "smart";
+const SMART_TEXT = {
+  smart: {
+    intro: "The car measures its own camera and head from a <b>straight tape of known width</b>: it moves the head to about 15 positions, "
+      + "reads the tape's two edges in each picture and solves everything at once (camera angle, roll, lens height, field of view, "
+      + "how the two servos turn the head and its lever arms). About 30 seconds. The car never drives.",
+    todo: ["Put the car on a <b>straight, flat piece of tape</b>: at least 60 cm of straight tape in front of it.",
+      "Point the car <b>exactly along the tape</b>, tape under the middle of the car: this defines \"straight ahead\".",
+      "Check the live picture: the tape must be visible (move the head with the buttons under the picture if needed).",
+      "Measure the <b>tape width</b> with a ruler and type it. Press <b>Start</b> and do not touch the car."],
+  },
+  remount: {
+    intro: "Use this after the camera was <b>taken off and put back</b> (it is held by a pin, so it never sits exactly the same). "
+      + "The servo model is kept; only how the camera sits on its bracket (angle, roll, yaw, lens height) is measured again. About 10 seconds.",
+    todo: ["Put the car on a <b>straight piece of tape</b>, pointing along it, tape under the middle of the car.",
+      "Press <b>Start</b> and do not touch the car."],
+  },
+};
+const VALUE_LABEL = { cam_pitch_deg: "camera angle at the reference tilt (deg)", cam_roll_deg: "roll on the bracket (deg)",
+  cam_mount_yaw_deg: "yaw on the bracket (deg)", cam_height_cm: "lens height (cm)", cam_calib_pan: "straight-ahead pan (deg)",
+  cam_pan_gain: "pan gain (deg/deg)", cam_tilt_gain: "tilt gain (deg/deg)", cam_hfov_deg: "field of view (deg)",
+  cam_pan_arm_cm: "tilt axis ahead of pan axis (cm)", cam_lens_arm_cm: "lens ahead of tilt axis (cm)", cam_lens_up_cm: "lens above tilt axis (cm)" };
+function setMode(m) {
+  mode = m;
+  dlg.dataset.mode = m;
+  document.querySelectorAll("#calModes button").forEach((b) => b.classList.toggle("on", b.dataset.mode === m));
+  if (SMART_TEXT[m]) {
+    $("smartIntro").innerHTML = SMART_TEXT[m].intro;
+    $("smartTodo").innerHTML = SMART_TEXT[m].todo.map((t) => `<li>${t}</li>`).join("");
+  }
+  stopClicking();
+  pushMarks();
+  render();
+}
+$("calModes").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (b && !(calibState && calibState.step)) setMode(b.dataset.mode);
+});
+function renderSmart(c, cfg) {
+  const running = c.step === mode, r = c.results && c.results[mode];
+  $("calRun").textContent = c.step ? "Cancel" : r ? "Start again" : "Start";
+  $("calRun").classList.toggle("danger", !!c.step);
+  let msg = "", cls = "";
+  if (c.step) msg = `${c.phase}...`;
+  else if (c.error && c.error.startsWith(mode)) { msg = c.error.slice(mode.length + 2); cls = "bad"; }
+  else if (r && r.ok) { msg = mode === "smart" ? "Calibration saved." : "Camera mount saved."; cls = "ok"; }
+  else if (mode === "remount" && !(cfg.cam_calib_quality > 0)) msg = "Run the Smart calibration once first.";
+  else if (cfg.cam_calib_quality > 0) msg = `Last calibration: quality ${cfg.cam_calib_quality}/100.`;
+  $("calMsg").textContent = msg;
+  $("calStatus").className = "cal-status " + cls;
+  $("calBar").style.width = (c.step ? Math.round((c.progress || 0) * 100) : 0) + "%";
+  const box = $("smartResult");
+  box.hidden = !r || running;
+  if (r && !running) {
+    box.classList.toggle("bad", !r.ok);
+    $("smartScore").textContent = `${r.quality}/100`;
+    $("smartVerdict").textContent = (r.ok ? "saved" : "NOT saved") + ` - ${r.n_views} views, fit ${fmt(r.rms_px, 2)} px`
+      + (r.final_width_cm ? `, tape now measures ${fmt(r.final_width_cm, 2)} cm` : "") + (r.lag_ms ? `, servo lag ${r.lag_ms} ms` : "");
+    $("smartChecks").innerHTML = r.checks.map((k) => `<li class="${k.ok ? "" : "bad"}">${G.esc(k.text)}`
+      + (k.fix ? `<small>${G.esc(k.fix)}</small>` : "") + "</li>").join("")
+      + (r.lag_note ? `<li class="bad">${G.esc(r.lag_note)}</li>` : "");
+    $("smartValues").innerHTML = Object.keys(r.values).map((k) => `<tr><td>${VALUE_LABEL[k] || k}</td><td>${fmt(r.before[k], 2)}</td>`
+      + `<td>&rarr; ${fmt(r.values[k], 2)}${r.sigma && r.sigma[k] !== undefined ? ` &plusmn;${fmt(r.sigma[k], 2)}` : ""}</td></tr>`).join("");
+    $("smartView").textContent = r.view ? r.view.text : "";
+  }
+}
 const fmt = (x, d = 1) => (x === null || x === undefined || Number.isNaN(x)) ? "--" : (+x).toFixed(d);
 const sgn = (x, d = 1) => (x === null || x === undefined) ? "--" : (x > 0 ? "+" : "") + (+x).toFixed(d);
 
@@ -26,7 +94,8 @@ function markValues() {
   return [+$("cD1").value, two ? +$("cD2").value : null].filter((x) => x >= 10 && x <= 150);
 }
 function pushMarks() {
-  const show = marksOn || clicking || (dlg.open && $("cShow").checked);
+  const manual = dlg.dataset.mode === "manual";            // [G] the D1 / D2 lines belong to the manual steps
+  const show = (marksOn && (manual || !dlg.open)) || clicking || (dlg.open && manual && $("cShow").checked);
   G.send({ t: "ring_marks", d_cm: show ? markValues() : [] });
   $("btnMarks").setAttribute("aria-pressed", String(!!marksOn));
   try { localStorage.setItem("cD1", $("cD1").value); localStorage.setItem("cD2", $("cD2").value); } catch (e) {}
@@ -42,12 +111,14 @@ for (const id of ["cD1", "cD2", "cTwo"]) $(id).addEventListener("input", pushMar
 document.addEventListener("g7:hello", () => { if (marksOn) pushMarks(); });   // the server forgot them
 
 /* ------------------------------------------------------------ open / close */
-function openDialog() {
+function openDialog(wanted) {
   const cfg = G.cfg;
+  $("smartTape").value = cfg.tape_width_cm !== undefined ? cfg.tape_width_cm : 5;
+  setMode(typeof wanted === "string" ? wanted : "smart");
   $("cH").value = cfg.cam_height_cm !== undefined ? cfg.cam_height_cm : 12;
   $("cArmL").value = cfg.cam_lens_arm_cm !== undefined ? cfg.cam_lens_arm_cm : 2;
   $("cArmP").value = cfg.cam_pan_arm_cm !== undefined ? cfg.cam_pan_arm_cm : 0;
-  $("cShow").checked = true; marksOn = true;
+  $("cShow").checked = true; if (mode === "manual") marksOn = true;
   $("calibPreview").src = `/stream/raw?_=${Date.now()}`;
   // start at the first step not done yet
   const done = cfg.cam_calib_done || 0;
@@ -59,8 +130,10 @@ function openDialog() {
   pushMarks();
   render();
 }
-$("btnCalibCam").onclick = openDialog;
-$("hCalib").onclick = openDialog;
+$("btnCalibCam").onclick = () => openDialog("smart");
+$("btnRecal").onclick = () => openDialog(G.cfg.cam_calib_quality > 0 ? "remount" : "smart");
+$("hCalib").onclick = () => openDialog(G.cfg.cam_calib_quality > 0 ? "remount" : "smart");
+$("cAuto").onclick = () => G.send({ t: "cam_auto_view" });
 $("cCancel").onclick = () => dlg.close();
 dlg.addEventListener("close", () => {
   stopClicking();
@@ -83,6 +156,13 @@ $("calReset").onclick = () => G.send({ t: "calib_reset", step: step() });
 $("calRun").onclick = () => {
   const s = step();
   if (calibState && calibState.step) { G.send({ t: "calib_cancel" }); return; }
+  if (mode !== "manual") {                       // [G] smart calibration / recalibrate
+    const tape = +$("smartTape").value, H = +$("smartH").value;
+    if (!(tape >= 1 && tape <= 15)) { G.toast("Tape width: measure it with a ruler (1-15 cm).", "warn"); return; }
+    if ($("smartH").value !== "" && !(H >= 3 && H <= 40)) { G.toast("Lens height: 3-40 cm, or leave it empty.", "warn"); return; }
+    G.send({ t: "calib_run", step: mode, tape_cm: tape, height_cm: H || 0, board: mode === "smart" && $("smartBoard").checked });
+    return;
+  }
   if (s === "height") {
     const H = +$("cH").value, L = +$("cArmL").value, P = +$("cArmP").value;
     if (!(H >= 3 && H <= 40)) { G.toast("Lens height: 3-40 cm, from the floor to the middle of the lens.", "warn"); return; }
@@ -176,6 +256,7 @@ function render() {
     li.classList.toggle("busy", c.step === k);
   });
   document.querySelectorAll("#calibDlg .cal-panel").forEach((p) => { p.hidden = p.dataset.step !== s; });
+  if (mode !== "manual") { renderSmart(c, cfg); renderLive(c.live || {}, cfg); return; }
   const running = !!c.step;
   $("calRun").textContent = running ? "Cancel" : s === "height" ? "Save" : (done & BIT[s]) ? "Run again" : "Run";
   $("calRun").classList.toggle("danger", running);
@@ -205,7 +286,8 @@ function renderLive(live, cfg) {
   const lines = [];
   lines.push(t ? `tape: ${sgn(t.x30_cm)} cm at 30 cm, angle ${sgn(t.heading)}°` + (t.width_cm ? `, width ${fmt(t.width_cm)} cm` : "")
                : "tape: not seen");
-  lines.push(strips ? `strips found at ${strips} cm` : "strips: none found");
+  if (mode === "manual") lines.push(strips ? `strips found at ${strips} cm` : "strips: none found");
+  else lines.push("the tape's two edges are drawn in colour when the car measures them");
   $("calLive").textContent = lines.join("\n");
   if (step() === "verify") {
     const tape = +cfg.tape_width_cm || 5;
@@ -222,5 +304,16 @@ function renderLive(live, cfg) {
 document.addEventListener("g7:state", (e) => {
   calibState = e.detail.calib || null;
   if (dlg.open) render();
+  // [G] self-check while driving, and the Auto view explanation in the camera card
+  const c = calibState || {}, w = c.watch;
+  if (w && w.state === "suspect") {
+    $("hCalib").hidden = false;
+    $("hCalib").textContent = `calibration looks wrong (tape measures ${fmt(w.width_cm)} cm) - click to recalibrate`;
+  }
+  const gz = e.detail.gaze || {}, info = $("autoViewInfo");
+  const v = c.view;
+  info.hidden = !v;
+  if (v) info.textContent = v.text + (gz.base_tilt !== null && gz.base_tilt !== undefined ? ` Now: tilt ${fmt(gz.base_tilt)}.` : "");
+  $("cAuto").classList.toggle("on", !!G.cfg.auto_view);
 });
 })();

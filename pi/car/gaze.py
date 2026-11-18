@@ -29,9 +29,28 @@ wrong, so the head is never moved (only the slow-down in glare works). The same 
 
 The head angles are servo angles around the saved line view (`line_pan`, `line_tilt`), converted with the
 calibrated gains (`cam_pan_gain`: servo deg -> camera yaw deg, `cam_tilt_gain`: servo deg -> pitch deg).
+
+Round 4 ([G], November 2026), "make good use of the fact that the camera moves":
+  * AUTO VIEW. With the Param `auto_view` on and a camera calibrated by the smart calibration, the line view is
+    not a saved guess any more: car/viewpoint.py computes it from the geometry (steepest view that still sees the
+    stopping distance, no walls). It is recomputed and saved when the autopilot engages (and the head goes there,
+    even with `auto_gaze` off), and with `auto_gaze` on the base tilt FOLLOWS THE SPEED while driving: faster ->
+    looks further, slower -> looks closer (slow, with hysteresis: the head does not pump). [P]'s floor limit
+    (`TrackResult.floor_limit_v`), when present, replaces the configured "floor ends here" distance.
+  * HEAD REQUESTS. Engineer [T]'s recovery logic sets `core.head_request = {"yaw_deg", "pitch_deg" or None,
+    "reason", "until", "priority"}` (lost-line scans, looking towards a remembered turn). A valid request is obeyed
+    before the gaze's own aim, also when `auto_gaze` is off - but never during the obstacle check (`core._look`),
+    never after a manual camera command (PAUSE_S; a request with priority >= 10 also overrides that), never outside
+    the servo range, and only in auto mode with pose-aware perception. When it ends the head returns to the base
+    view. Yaw / pitch are CAMERA angles in the car frame (+ right, + down), converted with the calibrated chain.
+  * RADAR SWEEP. With the distance sensor on the pan stage (`sonic_mount` = "pan", printed head option B), a car
+    waiting in front of an obstacle sweeps the head once and notes the distance per bearing (snapshot "radar"):
+    how wide the obstacle is and which side is free.
 """
 import math
 
+from . import viewpoint
+from .camera_pose import pose_to_servo
 from .controller import _extend, clamp
 
 PAUSE_S = 4.0            # a manual camera command pauses the gaze this long
@@ -48,6 +67,21 @@ SCAN = (0.5, 1.0, 0.0, -0.5, -1.0, 0.0)   # search pattern, x gaze_max_deg, firs
 SCAN_HOLD_S = 0.4        # hold each search position this long (a frame taken while the head moves is blurred)
 SCAN_DELAY_S = 0.25      # the pilot must search this long before the head scans (not for the first frames)
 SPEED_REASON = "glare: looking closer"
+BASE_RATE_DEG_S = 10.0   # how fast the base tilt follows the speed (slow: a moving head blurs the picture)
+BASE_DEADBAND_DEG = 2.0  # the base tilt only starts to move when the wanted view differs by more than this
+BASE_SPEED_STEP = 0.04   # the auto view is recomputed when the speed changed by this much (m/s)
+REQUEST_OVERRIDE = 10    # a head request with at least this priority also overrides the manual-camera pause
+RADAR_YAWS = (-35.0, -18.0, 0.0, 18.0, 35.0)
+RADAR_HOLD_S, RADAR_AFTER_S = 0.45, 1.0   # per bearing; a blocked car waits this long before sweeping
+
+
+def auto_view_ready(cfg):
+    """Auto view is used only with a camera calibrated by the smart calibration (quality > 0): with a guessed
+    geometry the computed view would be a guess too."""
+    try:
+        return bool(cfg["auto_view"]) and bool(cfg["cam_calibrated"]) and int(cfg["cam_calib_quality"]) > 0
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def pose_aware():
@@ -96,6 +130,10 @@ def pilot_confidence(pilot, res):
 
 
 class GazeController:
+    # [G] this controller drives `core.head_request` itself (priority over its own aim, never during the obstacle
+    # check, servo limits): [T]'s fallback `tracking.apply_head_request` in core then does nothing
+    obeys_requests = True
+
     def __init__(self):
         self.paused_until = 0.0
         self.reset()
@@ -117,6 +155,17 @@ class GazeController:
         self.scan_t0 = None
         self.target = None         # (pan, tilt) last asked
         self.speed_factor = 1.0
+        # [G] auto view, head requests, radar sweep
+        self._was_auto = False
+        self.base_tilt = None      # servo deg: the speed-dependent line-view tilt (None = the saved line view)
+        self._base_moving = False
+        self._bv = None            # (key, pan, tilt) of the last computed auto view
+        self.view = None           # its explanation (dict)
+        self.floor_m = None        # [P]'s floor limit as a distance, filtered
+        self.request = None        # the head request being obeyed
+        self.radar = []            # [(bearing deg, cm or None)] of the last sweep
+        self._radar = None         # sweep in progress
+        self._blocked_since = None
 
     # -- inputs -----------------------------------------------------------------------------------------------
     def manual(self, now):
@@ -134,6 +183,75 @@ class GazeController:
         self.glare_f += a * (float(getattr(res, "glare_frac", 0.0)) - self.glare_f)
         if getattr(res, "found", False):            # a lost line is the scan's business, not the close-up's
             self.conf_f += a * (pilot_confidence(pilot, res) - self.conf_f)
+        # [G] where the floor ends according to the perception ([P]'s floor_limit_v), as a distance on the floor
+        v_lim, cam = getattr(res, "floor_limit_v", None), (res.debug or {}).get("cam") if hasattr(res, "debug") else None
+        if v_lim is not None and cam is not None:
+            try:
+                X, Z = cam.pixel_to_ground(cam.cx, float(v_lim))
+                d = math.hypot(float(X), float(Z))
+                if math.isfinite(d) and d > 0.2:
+                    self.floor_m = d if self.floor_m is None else self.floor_m + a * (d - self.floor_m)
+            except Exception:
+                pass
+
+    # -- [G] auto view and head requests ------------------------------------------------------------------------
+    def _base_view(self, cfg, now, dt, pilot, line_view):
+        """(pan, tilt) the gaze works around: the saved line view, or the Auto view for the current speed."""
+        if not auto_view_ready(cfg):
+            self.base_tilt, self._bv = None, None
+            return line_view
+        v = max(float(getattr(pilot, "v_now", 0.0) or 0.0), 0.0)
+        key = (getattr(cfg, "version", 0), int(v / BASE_SPEED_STEP), None if self.floor_m is None else round(self.floor_m, 1))
+        if self._bv is None or self._bv[0] != key:
+            # never flatter... never STEEPER than what 70 % of the cruise speed needs: the car is about to speed up
+            v_view = max(v, 0.7 * viewpoint.cruise_speed_mps(cfg))
+            cond = {"floor_limit_m": self.floor_m} if self.floor_m else None
+            pan, tilt, self.view = viewpoint.best_view(cfg, v_view, cond)
+            self._bv = (key, pan, tilt)
+        _, pan, tilt = self._bv
+        if self.base_tilt is None:
+            self.base_tilt = line_view[1]
+        err = tilt - self.base_tilt
+        if abs(err) > BASE_DEADBAND_DEG:
+            self._base_moving = True
+        if self._base_moving:
+            step = BASE_RATE_DEG_S * dt
+            self.base_tilt += clamp(err, -step, step)
+            if abs(tilt - self.base_tilt) < 0.25:
+                self._base_moving = False
+        return pan, self.base_tilt
+
+    @staticmethod
+    def _valid_request(request, now):
+        """The head request if it is well formed and not over, else None."""
+        if not isinstance(request, dict):
+            return None
+        try:
+            yaw = float(request["yaw_deg"])
+            until = float(request.get("until", 0.0))
+            pitch = request.get("pitch_deg")
+            pitch = None if pitch is None else float(pitch)
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not math.isfinite(yaw) or now >= until or (pitch is not None and not math.isfinite(pitch)):
+            return None
+        return {"yaw_deg": yaw, "pitch_deg": pitch, "reason": str(request.get("reason", "")),
+                "priority": int(request.get("priority", 0) or 0), "until": until}
+
+    def _obey(self, req, cfg, base):
+        """Servo targets for a head request (camera yaw / pitch in the car frame), inside the servo range."""
+        yaw = clamp(req["yaw_deg"], -90.0, 90.0)
+        if req["pitch_deg"] is None:
+            pan, _ = pose_to_servo(cfg, yaw, float(cfg["cam_pitch_deg"]))
+            tilt = base[1]
+        else:
+            pan, tilt = pose_to_servo(cfg, yaw, clamp(req["pitch_deg"], -10.0, 89.0))
+        pan = clamp(pan, float(cfg["cam_pan_min"]), float(cfg["cam_pan_max"]))
+        tilt = clamp(tilt, float(cfg["cam_tilt_min"]), float(cfg["cam_tilt_max"]))
+        self.request, self.yaw = req, yaw
+        self.state = "request: " + (req["reason"] or "head")
+        self.active, self.target, self.scan_t0 = True, (pan, tilt), None
+        return self.target
 
     def _want_closeup(self, now, cfg):
         on_c, on_g = float(cfg["gaze_clutter_on"]), float(cfg["gaze_glare_on"])
@@ -151,27 +269,45 @@ class GazeController:
         return self.closeup
 
     # -- one control tick -------------------------------------------------------------------------------------
-    def update(self, now, dt, cfg, *, auto, pilot, res, state, looking):
+    def update(self, now, dt, cfg, *, auto, pilot, res, state, looking, request=None):
         """Head targets (pan, tilt) in servo degrees for this tick, or None to leave the head alone.
 
         auto: the autopilot is driving; pilot: the following model; res: latest TrackResult; state: the pilot's
-        state this tick ("follow", "memory", "search", ...); looking: the obstacle check holds the head."""
+        state this tick ("follow", "memory", "search", ...); looking: the obstacle check holds the head;
+        request: engineer [T]'s `core.head_request` (see the module docstring)."""
         self._watch_quality(res, pilot)
+        engaged, self._was_auto = auto and not self._was_auto, auto
+        usable = auto and cfg["vision_mode"] != "simple"
+        go_to_view = False
+        if engaged and usable and auto_view_ready(cfg):
+            # [G] the autopilot starts: the line view is computed for the cruise speed and saved
+            self.view = viewpoint.apply_auto_view(cfg)
+            self.base_tilt, self._bv = None, None
+            go_to_view = pose_aware() and now >= self.paused_until
         line_view = (float(cfg["line_pan"]), float(cfg["line_tilt"]))
         self.enabled = bool(cfg["auto_gaze"])
-        if not (auto and self.enabled and cfg["vision_mode"] != "simple"):
+        req = self._valid_request(request, now) if usable and pose_aware() else None
+        if req is None:
+            self.request = None
+        if not usable or (not self.enabled and req is None):
             was = self.active and now >= self.paused_until
             self.yaw, self.close, self.closeup, self.clean_since, self.scan_t0 = 0.0, 0.0, False, None, None
             self.active, self.state, self.speed_factor, self.aim = False, "off", 1.0, None
-            return line_view if was else None          # the pilot stopped: back to the line view, once
+            # the pilot stopped (or a head request ended): back to the line view, once
+            return line_view if (was or (go_to_view and not looking)) else None
         if looking:
             self.state = "checking"                     # obstacle check: the head belongs to core for now
             return None
-        if now < self.paused_until:
+        if now < self.paused_until and not (req is not None and req["priority"] >= REQUEST_OVERRIDE):
             self.state = "paused"
             self.close = max(0.0, self.close - dt / CLOSE_OUT_S)
             self.speed_factor, self.active = 1.0, False
             return None
+        base = self._base_view(cfg, now, dt, pilot, line_view) if self.enabled else line_view
+        if req is not None:
+            if not self.enabled:
+                self.speed_factor = 1.0
+            return self._obey(req, cfg, base)
 
         # close-up level and the speed that goes with it
         want = self._want_closeup(now, cfg)
@@ -207,8 +343,8 @@ class GazeController:
         self.state = label
         pan_gain = float(cfg["cam_pan_gain"]) if abs(float(cfg["cam_pan_gain"])) > 0.05 else -1.0
         tilt_gain = float(cfg["cam_tilt_gain"]) if abs(float(cfg["cam_tilt_gain"])) > 0.05 else 1.0
-        pan = line_view[0] + self.yaw / pan_gain
-        tilt = line_view[1] + self.close * float(cfg["gaze_closeup_deg"]) / tilt_gain
+        pan = base[0] + self.yaw / pan_gain
+        tilt = base[1] + self.close * float(cfg["gaze_closeup_deg"]) / tilt_gain
         pan = clamp(pan, float(cfg["cam_pan_min"]), float(cfg["cam_pan_max"]))
         tilt = clamp(tilt, float(cfg["cam_tilt_min"]), float(cfg["cam_tilt_max"]))
         self.active, self.target = True, (pan, tilt)
@@ -248,10 +384,49 @@ class GazeController:
         cfg = core.cfg
         auto = core.mode == "auto" and not core.estop and core.link_ok
         aim = self.update(now, dt, cfg, auto=auto, pilot=core.pilot, res=core.vision.result,
-                          state=core.auto_state, looking=core._look is not None)
+                          state=core.auto_state, looking=core._look is not None,
+                          request=getattr(core, "head_request", None))
+        sweep = self._radar_sweep(core, now, auto)
+        if sweep is not None:
+            aim = sweep
         if aim is not None:
             core.pan_t, core.tilt_t = aim
             core._clamp_cam()
+
+    def _radar_sweep(self, core, now, auto):
+        """[G] sensor on the pan stage (`sonic_mount` = "pan"): a car waiting in front of an obstacle sweeps the
+        head once and notes the sensor's distance at each bearing. Returns head targets while sweeping, else None."""
+        cfg = core.cfg
+        waiting = (auto and getattr(core, "blocked", False) and cfg["sonic_mount"] == "pan" and cfg["sonic_enabled"]
+                   and core._look is None and now >= self.paused_until and self.request is None and pose_aware()
+                   and cfg["vision_mode"] != "simple")
+        if not waiting:
+            self._blocked_since, self._radar = None, None
+            return None
+        if self._blocked_since is None:
+            self._blocked_since = now
+        if self._radar is None:
+            if now - self._blocked_since < RADAR_AFTER_S or self._radar == "done":
+                return None
+            self._radar = {"t0": now, "got": []}
+        if self._radar == "done":
+            return None
+        k = int((now - self._radar["t0"]) / RADAR_HOLD_S)
+        got = self._radar["got"]
+        while len(got) < min(k, len(RADAR_YAWS)):               # the bearing just left: keep its reading
+            cm = core.sonic.reading_cm(now, max_age=0.6 * RADAR_HOLD_S)
+            got.append((RADAR_YAWS[len(got)], None if cm is None else round(cm)))
+        if k >= len(RADAR_YAWS):
+            self.radar, self._radar = got, "done"
+            free = [f"{'left' if y < 0 else 'right'} ({abs(y):.0f} deg)" for y, cm in got
+                    if y != 0.0 and (cm is None or cm > 80)]
+            core._event("obstacle", "Radar sweep: " + ", ".join(f"{y:+.0f} deg {'-' if cm is None else cm} cm"
+                                                                 for y, cm in got)
+                        + (". Free: " + ", ".join(free) + "." if free else ". No free side."))
+            return float(cfg["line_pan"]), core.tilt_t
+        pan, _ = pose_to_servo(cfg, RADAR_YAWS[k], float(cfg["cam_pitch_deg"]))
+        self.state = "radar sweep"
+        return clamp(pan, float(cfg["cam_pan_min"]), float(cfg["cam_pan_max"])), core.tilt_t
 
     def snapshot(self, now):
         return {"on": self.enabled, "state": self.state, "yaw": round(self.yaw, 1), "close": round(self.close, 2),
@@ -260,4 +435,12 @@ class GazeController:
                 else [round(self.target[0], 1), round(self.target[1], 1)],
                 "clutter": round(self.clutter_f, 2), "glare": round(self.glare_f, 3), "conf": round(self.conf_f, 2),
                 "speed": round(self.speed_factor, 2), "paused_s": round(max(0.0, self.paused_until - now), 1),
-                "pose_aware": pose_aware()}
+                "pose_aware": pose_aware(),
+                # [G]
+                "request": None if self.request is None else self.request["reason"],
+                "base_tilt": None if self.base_tilt is None else round(self.base_tilt, 1),
+                "view": None if self.view is None else {k: self.view.get(k) for k in
+                                                         ("tilt", "pitch_deg", "near_cm", "far_cm", "look_cm",
+                                                          "speed_mps", "limits")},
+                "floor_cm": None if self.floor_m is None else round(self.floor_m * 100),
+                "radar": [[y, cm] for y, cm in self.radar]}

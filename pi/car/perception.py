@@ -19,7 +19,9 @@ import cv2
 import numpy as np
 
 from .camera_pose import camera_for_pose, reference_pose
+from .floor_model import FloorModel
 from .geometry import CameraModel, calibrate_pitch
+from .ground_motion import GroundMotion
 from .line_detector import LineConfig, LineDetector
 from .tape_detector import TapeConfig, TapeDetector
 from .obstacles import DEFAULT_COLOUR_PATH, ObstacleColour, ObstacleDetector, lateral_gap
@@ -127,6 +129,13 @@ class Perception:
     POSE_REBUILD_DEG = 0.2     # bird's-eye homography / obstacle camera rebuilt when the head moved more than this
     TRACK_SHIFT_DEG = 0.3      # tape detector: its tracking mask is moved with the head beyond this ...
     TRACK_RESET_DEG = 3.0      # ... and forgotten beyond this (the image changed too much to trust it)
+    WIDTH_ABSURD = 10.0        # a NEW band this many times wider / thinner than the tape is rejected whatever its
+                               # score while the geometry is not trusted. [P2] Was 4.5, for a calibration wrong by
+                               # 2-3x with a 5 cm tape; the team's tape is 3 cm and the same wrong geometry (the
+                               # saved one of the first runs) measures it 5-9x as wide.
+    WIDTH_PITCH_DEG = 2.0      # [P2] pitch uncertainty of a trusted calibration, for the width tolerance (see below)
+    SIMPLE_LIMIT_MARGIN = 0.04 # simple detector: also ignore this fraction of the height just below the floor
+                               # limit (the skirting board and its bright rim)
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -147,6 +156,11 @@ class Perception:
         self.pose_at = None
         self.pose = None             # CameraPose of the last processed frame
         self.probe = None            # probe(frame, res): calibration measurements, run in the vision thread
+        # [P] round 4: where the floor ends in the picture, and "does it move like the floor?"
+        self.floor = FloorModel()
+        self.floor_limit = None      # FloorLimit of the last processed frame (None: not estimated)
+        self.ground_motion = GroundMotion()
+        self.motion = None           # ground_motion.MotionHistory, set and fed by core (None: no motion check)
         self.calib_draw = None       # calib_draw(img, res): calibration overlay on the camera views
 
     # -- camera geometry ---------------------------------------------------------------
@@ -186,7 +200,8 @@ class Perception:
         """Has the camera changed enough to rebuild what was computed from it?"""
         return (a is None or abs(a.yaw_deg - b.yaw_deg) > tol_deg or abs(a.pitch_deg - b.pitch_deg) > tol_deg
                 or abs(a.hfov_deg - b.hfov_deg) > 1e-6 or abs(a.height_m - b.height_m) > 5e-4
-                or abs(a.lens_x_m - b.lens_x_m) > 5e-4 or abs(a.lens_z_m - b.lens_z_m) > 5e-4)
+                or abs(a.lens_x_m - b.lens_x_m) > 5e-4 or abs(a.lens_z_m - b.lens_z_m) > 5e-4
+                or abs(a.roll_deg - b.roll_deg) > tol_deg)
 
     def _detector(self, cam=None):
         c = self.cfg
@@ -209,8 +224,9 @@ class Perception:
     def _tape_detector(self, cam=None):
         c = self.cfg
         key = tuple(c[k] for k in ("cam_hfov_deg", "cam_height_cm", "cam_pitch_deg", "tape_width_cm",
-                                   "tape_proc_height", "tape_contrast", "tape_min_score", "tape_gap_cm",
-                                   "tape_learned", "tape_model_weight", "tape_colour_memory"))
+                                   "cam_roll_deg", "cam_mount_yaw_deg", "tape_proc_height", "tape_contrast",
+                                   "tape_min_score", "tape_gap_cm", "tape_learned", "tape_model_weight",
+                                   "tape_colour_memory", "tape_top_start"))
         if key != self._tape_key:
             model = None
             if c["tape_learned"]:
@@ -220,7 +236,8 @@ class Perception:
             tc = TapeConfig(proc_height=int(c["tape_proc_height"]), contrast_min=int(c["tape_contrast"]),
                             min_score=float(c["tape_min_score"]), tape_width_m=float(c["tape_width_cm"]) / 100.0,
                             gap_max_m=float(c["tape_gap_cm"]) / 100.0, model=model,
-                            model_weight=float(c["tape_model_weight"]), colour_memory=bool(c["tape_colour_memory"]))
+                            model_weight=float(c["tape_model_weight"]), colour_memory=bool(c["tape_colour_memory"]),
+                            top_start_policy=bool(c["tape_top_start"]))
             old = self._tape
             self._tape = TapeDetector(cam or self.camera_model(), tc)
             if old is not None:
@@ -302,20 +319,46 @@ class Perception:
         pose = self.pose = self.frame_pose(ts)
         cam = self.camera_model(w, h, pose)
         mode = self.cfg["vision_mode"]
+        # [P] where the floor ends in this frame (geometry + the picture + memory): shared by every detector
+        fl = self.floor_limit = self._floor_limit(frame, cam, ts)
         if mode == "simple":
-            res = self.simple.process(frame, self.cfg, ts, frame_id)
+            res = self.simple.process(frame, self.cfg, ts, frame_id,
+                                      floor_limit=None if fl is None or fl.v <= 0 else
+                                      (fl.v / h + self.SIMPLE_LIMIT_MARGIN, fl.slope))
         elif mode == "tape":
             res = self._process_tape(frame, ts, frame_id, cam)
         else:
             res = self._process_birdseye(frame, ts, frame_id, cam)
         res.cam_yaw_deg, res.cam_pitch_deg = float(pose.yaw_deg), float(pose.pitch_deg)
         res.debug["cam"], res.debug["pose"] = cam, pose
+        if fl is not None:
+            res.floor_limit_v = round(float(fl.v), 1)
+            res.debug["floor"] = fl
         if self.probe is not None:
             try:
                 self.probe(frame, res)
             except Exception as e:  # a calibration bug must not stop the vision
                 print("calibration probe error:", repr(e))
         return res
+
+    def geometry_trusted(self):
+        """Has the camera geometry really been calibrated on this car? `cam_calibrated` alone was True on the first
+        real runs with a geometry wrong by 2-3x (old procedure, head moved afterwards); the calibration wizard
+        records its steps in `cam_calib_done`. ([G] owns the calibration: adapt this one place if the flags change.)
+        [G] also not when the smart calibration scored low, nor while the driving self-check (car/calib_watch.py)
+        says the tape does not measure its real width (camera knocked or remounted)."""
+        from .calib_watch import geometry_trusted
+        return geometry_trusted(self.cfg, getattr(self, "geometry_suspect", False))
+
+    def _floor_limit(self, frame, cam, ts):
+        """The estimated end of the floor in this frame (car/floor_model.py), or None when switched off."""
+        if not self.cfg["floor_limit_auto"]:
+            return None
+        try:
+            return self.floor.update(frame, cam, ts, calibrated=self.geometry_trusted())
+        except Exception as e:      # an estimate must never stop the vision
+            print("floor limit error:", repr(e))
+            return None
 
     def _process_birdseye(self, frame, ts, frame_id, cam):
         h, w = frame.shape[:2]
@@ -345,9 +388,19 @@ class Perception:
         shape (sharp edges, perspective, no glare) instead of "bright and thin", so bright reflections lose."""
         h, w = frame.shape[:2]
         det = self._tape_detector(cam if cam is not None else self.camera_model(w, h))
+        # [P] the floor limit and the motion check of this frame
+        fl, k = self.floor_limit, det.cfg.proc_height / h
+        det.floor_limit = None if fl is None else (fl.v * k, fl.slope, fl.conf)
+        det.motion_scorer = None
+        if self.cfg["tape_ground_motion"] and self.motion is not None and ts is not None:
+            det.motion_scorer = lambda cands, mask, cam_p, top: self.ground_motion.score(
+                cands, mask, cam_p, ts, lambda a, b: self.motion.between(a, b, self.cfg), top)
         m = det.detect(frame)
         res = TrackResult(ts=ts, frame_id=frame_id, size=(w, h), metric=True, thr=int(self.cfg["tape_contrast"]))
         res.debug = {"m": m, "det": det, "tape": True}
+        res.blur = float(getattr(m, "blur", 0.0))
+        res.alternatives = list(getattr(m, "alternatives", []))
+        res.evidence = dict(getattr(m, "evidence", {}) or {"blur": round(res.blur, 2)})
         # [C2] image quality (scattered reflections, burnt-out floor) for the gaze controller and the logs
         res.clutter, res.glare_frac = float(getattr(m, "clutter", 0.0)), float(getattr(m, "glare_frac", 0.0))
         tape_mask = getattr(m, "tape_mask", None)
@@ -355,12 +408,50 @@ class Perception:
         if not m.found or len(m.points_m) < 2:
             best = max((c.score for c in getattr(m, "candidates", [])), default=None)
             res.reason = "no tape in view" if best is None else f"no candidate looks like tape (best score {best:.1f})"
+            if getattr(m, "hypothesis", None):
+                res.reason = m.hypothesis
             return res
-        if self.cfg["check_tape_width"] and self.cfg["cam_calibrated"]:
-            width = self._tape_width_m(m, det)
-            tape, tol = float(self.cfg["tape_width_cm"]) / 100.0, float(self.cfg["tape_width_tol"])
-            if width is not None and not (tape / tol <= width <= tape * tol):
+        # [P] The metric width is EVIDENCE, not a veto: on the first real runs the calibration was wrong by 2-3x and
+        # the real tape was thrown away as "a 12-19 cm wide band". The measured width is always reported
+        # (evidence.width_m: the calibration can correct itself with it). While the geometry is NOT trusted
+        # (geometry_trusted(): the calibration wizard has not run), the band is rejected only when it is not the
+        # line of the last frames AND is a weak candidate or absurdly wide / thin (WIDTH_ABSURD). With a trusted
+        # geometry the check is strict, as before.
+        width = self._tape_width_m(m, det)
+        tape, tol = float(self.cfg["tape_width_cm"]) / 100.0, float(self.cfg["tape_width_tol"])
+        # [P2] A width measured far away, seen at a grazing angle, is only as good as the camera pitch: a pitch
+        # error dp scales floor distances by about 1 + dp / tan(view angle). With a narrow lens looking only ~15 deg
+        # down (the first recordings: a cropped 22 deg picture), tape 50 cm ahead is seen 7 deg down: 1 deg of pitch
+        # is 15 % of width. The tolerance widens accordingly (a steep view, 30 deg and more, barely changes it).
+        view = getattr(m, "width_view_deg", None)
+        if view is not None:
+            tol *= 1.0 + math.radians(self.WIDTH_PITCH_DEG) / max(math.tan(math.radians(view)), 0.05)
+        ev = res.evidence
+        if width is not None:
+            ev["width_m"] = round(width, 4)
+            # [P2] too thin: the bright band across the tape (a lower bound only when the band runs out of the
+            # picture: then unknown); too wide: the band, but at most 1.5x the selected pixels alone (a glow
+            # attached to the tape is not counted; the selected piece is often a trimmed part of the band)
+            core = getattr(m, "width_core", None)
+            partial = bool(getattr(m, "width_partial", False))
+            wide = width if core is None else min(width, 1.5 * core)
+            ev["width_ok"] = True
+            if wide > tape * tol:
+                ev["width_ok"], width = False, wide         # (the reason names the width that failed)
+            elif width < tape / tol:
+                ev["width_ok"] = None if partial else False  # partial: part of the band is out of the picture
+            if partial:
+                ev["width_partial"] = True
+        if self.cfg["check_tape_width"] and self.cfg["cam_calibrated"] and ev.get("width_ok") is False:
+            ratio = max(width / tape, tape / max(width, 1e-4))
+            weak = not ev.get("tracked") and (ev.get("score", 0.0) < det.cfg.min_score + 0.5
+                                              or ratio > self.WIDTH_ABSURD)
+            if weak or self.geometry_trusted():
                 res.reason = f"a {width * 100:.0f} cm wide band is not the {tape * 100:g} cm tape"
+                det.forget_line()
+                res.alternatives = ([{"path_m": [(round(float(x), 3), round(float(z), 3)) for x, z in m.points_m],
+                                      "score": ev.get("score"), "p_tape": None, "why": "wrong width"}]
+                                    + res.alternatives)[:3]
                 return res
         P = np.array(m.points_m)                       # (X, Z) on the floor
         path = getattr(m, "path_m", None)
@@ -385,6 +476,8 @@ class Perception:
         res.offset_m, res.heading_deg = float(poly(z_ref)), math.degrees(math.atan(slope))
         res.curvature = float(poly.deriv(2)(z_ref)) / (1 + slope ** 2) ** 1.5 if deg == 2 else 0.0
         res.visible_m, res.conf = float(P[:, 1].max()), m.confidence
+        if ev.get("width_ok") is False:
+            res.conf *= 0.8          # followed, but the geometry and the band disagree: a little less sure
         res.coef, res.z_span = tuple(float(v) for v in coef), (float(P[:, 1].min()), float(P[:, 1].max()))
         res.points_m, res.points_px = m.points_m, m.points_px
         res.turn_ahead = bool(getattr(m, "turn_ahead", False))
@@ -398,7 +491,12 @@ class Perception:
         """Real width of the selected band, from the calibrated camera (None if it cannot be measured).
 
         A reflection streak is usually much wider (or thinner) than the tape; this is only meaningful once the
-        camera geometry is calibrated."""
+        camera geometry is calibrated.
+        [P2] Measured ACROSS the traced tape on the floor when the detector traced it (TapeDetector._cross_width:
+        right on bends and on bands that cross the picture sideways); else from horizontal rows of pixels."""
+        if getattr(m, "path_m", None) is not None:
+            w = getattr(m, "width_m", None)
+            return None if w is None else float(w)     # (too short a piece to measure across: unknown)
         tape, pts = getattr(m, "tape_mask", None), m.points_px
         if tape is None or len(pts) < 3:
             return None
@@ -407,8 +505,8 @@ class Perception:
         for _, py in pts[:max(3, len(pts) // 2)]:                 # the near half of the tape: best resolution
             row = int(min(max(py / m.scale, 0), h - 1))
             cols = np.nonzero(tape[row])[0]
-            if cols.size < 3:
-                continue
+            if cols.size < 3 or cols.min() <= 1 or cols.max() >= tape.shape[1] - 2:
+                continue                                           # ([P2] cut by the picture's side: not a width)
             X, Z = det.cam.pixel_to_ground(np.array([cols.min(), cols.max() + 1.0]), np.array([row, row], float))
             if np.all(np.isfinite(Z)):
                 widths.append(abs(float(X[1] - X[0])))

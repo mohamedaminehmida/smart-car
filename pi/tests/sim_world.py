@@ -582,3 +582,300 @@ class HeadSim:
             if until is not None and until():
                 break
         return self
+
+
+# ---- [G] smart camera (round 4): sub-pixel renders for the calibration solver, the printed board, a wall ----------
+def render_precise(cam, tape_x=0.0, tape_psi_deg=0.0, tape=TAPE_M, rng=None, colour=BEIGE, z_from=None, z_to=3.0,
+                   board=None, wall_m=None, noise=5):
+    """The floor seen by `cam` with ONE straight tape, drawn with anti-aliased sub-pixel edges (render() rounds
+    its polygons to whole pixels and makes the band ~1 px too wide: fine for driving tests, not for testing a
+    calibration that reads the tape's width).
+
+    tape_x: X of the tape's centre line at Z = 0 (m, car frame); tape_psi_deg: its heading (+ = to the right);
+    z_from: where the tape starts (default: just in front of the lens); board: (x, z, psi_deg) of the printed
+    chessboard's centre on the floor (see car/tapecal.py BOARD_INNER), or None; wall_m: a bright wall with a
+    window standing across the floor at that distance (everything above its foot is not floor)."""
+    from car.tapecal import BOARD_INNER, BOARD_SQUARE_MM
+    h, w = cam.height, cam.width
+    img = np.full((h, w, 3), (60, 64, 68), np.uint8)
+    t = math.tan(math.radians(tape_psi_deg))
+    half = 0.5 * tape / math.cos(math.radians(tape_psi_deg))
+    zs = np.linspace(0.0, z_to, 400)
+    front = cam.ground_depth(tape_x + t * zs, zs) > 0.03
+    if z_from is not None:
+        front &= zs >= z_from
+    if front.sum() >= 2:
+        z0, z1 = float(zs[front][0]), float(zs[front][-1])
+        X = np.array([tape_x + t * z0 - half, tape_x + t * z1 - half, tape_x + t * z1 + half, tape_x + t * z0 + half])
+        Z = np.array([z0, z1, z1, z0])
+        # drawn 4x larger then averaged down: true sub-pixel edges (OpenCV's anti-aliased fill widens a polygon by
+        # about half a pixel on each side)
+        k = 4
+        uv = np.clip((cam.ground_to_pixel(X, Z) + 0.5) * k - 0.5, -60000, 60000)
+        big = np.zeros((h * k, w * k), np.uint8)
+        cv2.fillPoly(big, [np.round(uv * 16).astype(np.int32)], 255, shift=4)
+        a = cv2.resize(big, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)[..., None] / 255.0
+        img = (img * (1 - a) + np.array(colour, np.float32) * a).astype(np.uint8)
+    if board is not None:
+        nx, ny = BOARD_INNER[0] + 1, BOARD_INNER[1] + 1         # squares
+        sq, ppm = BOARD_SQUARE_MM / 1000.0, 2000.0
+        m = int(0.5 * sq * ppm)                                 # white margin of half a square
+        tw, th = int(nx * sq * ppm) + 2 * m, int(ny * sq * ppm) + 2 * m
+        tex = np.full((th, tw), 245, np.uint8)
+        for i in range(nx):
+            for j in range(ny):
+                if (i + j) % 2 == 0:
+                    tex[m + int(j * sq * ppm):m + int((j + 1) * sq * ppm), m + int(i * sq * ppm):m + int((i + 1) * sq * ppm)] = 25
+        bx, bz, bpsi = board
+        c, s = math.cos(math.radians(bpsi)), math.sin(math.radians(bpsi))
+        # texture pixel -> board metres (centred) -> floor (X, Z) -> image
+        A = np.array([[1 / ppm, 0, -tw / (2 * ppm)], [0, 1 / ppm, -th / (2 * ppm)], [0, 0, 1]])
+        B = np.array([[c, s, bx], [-s, c, bz], [0, 0, 1]])
+        Hm = cam.ground_homography() @ B @ A
+        warped = cv2.warpPerspective(tex, Hm, (w, h), flags=cv2.INTER_AREA)
+        mask = cv2.warpPerspective(np.full_like(tex, 255), Hm, (w, h), flags=cv2.INTER_NEAREST) > 0
+        img[mask] = warped[mask][:, None]
+    if wall_m is not None:
+        xs = np.linspace(-3.0, 3.0, 61)
+        uv = cam.ground_to_pixel(xs, np.full_like(xs, wall_m))
+        ok = cam.ground_depth(xs, np.full_like(xs, wall_m)) > 0.05
+        if ok.sum() >= 2:
+            foot = np.clip(uv[ok], -20000, 20000)
+            poly = np.vstack([foot, [[foot[-1, 0], -20000], [foot[0, 0], -20000]]])
+            cv2.fillPoly(img, [np.round(poly).astype(np.int32)], (150, 150, 145))
+            # a window: brighter than the tape, above the wall's foot
+            top = np.array([np.interp(0.2, xs[ok], foot[:, 0]), np.interp(0.9, xs[ok], foot[:, 0])])
+            v_foot = float(np.interp(0.5, xs[ok], foot[:, 1]))
+            if v_foot > 8:
+                cv2.rectangle(img, (int(top[0]), 0), (int(top[1]), int(0.6 * v_foot)), (250, 250, 250), -1)
+    if rng is not None and noise:
+        n = rng.integers(-noise, noise + 1, (h, w, 1)).astype(np.int16)
+        img = np.clip(img.astype(np.int16) + n, 0, 255).astype(np.uint8)
+    return img
+
+
+def precise_scene(tape_x=0.012, tape_psi_deg=0.0, **kw):
+    """Scene function for HeadSim: a straight tape under the car, rendered with sub-pixel edges."""
+    return lambda cam, rng: render_precise(cam, tape_x, tape_psi_deg, rng=rng, **kw)
+
+
+# ==== [T] smart tracking bench (round 4): head requests, reversing, torque vectoring, laps, a fast detector ========
+
+def hairpin(radius=0.3, lead=1.0, tail=0.8):
+    """Straight, a 180 degree U-turn to the right, straight back."""
+    return corner(radius=radius, angle_deg=180.0, lead=lead, tail=tail)
+
+
+def stadium(straight_m=1.4, radius=0.5):
+    """A closed track (for lap times): two straights joined by two half circles, driven clockwise. The path starts
+    in the middle of the left straight, heading +Z, and closes on itself."""
+    pts = [(0.0, z) for z in np.arange(0.0, straight_m / 2, 0.01)]
+    for a in np.arange(0.0, math.pi, 0.01 / radius):
+        pts.append((radius * (1 - math.cos(a)), straight_m / 2 + radius * math.sin(a)))
+    pts += [(2 * radius, z) for z in np.arange(straight_m / 2, -straight_m / 2, -0.01)]
+    for a in np.arange(0.0, math.pi, 0.01 / radius):
+        pts.append((radius * (1 + math.cos(a)), -straight_m / 2 - radius * math.sin(a)))
+    pts += [(0.0, z) for z in np.arange(-straight_m / 2, 0.0, 0.01)]
+    return np.array(pts)
+
+
+def circuit(straight_m=1.2, radius=0.45, chicane=0.12):
+    """A closed track with more to it than the stadium: the back straight has an S-bend (chicane)."""
+    pts = stadium(straight_m, radius)
+    back = np.isclose(pts[:, 0], 2 * radius, atol=1e-6)
+    z = pts[back, 1]
+    pts[back, 0] += chicane * np.sin(2 * math.pi * (z - z.min()) / max(z.max() - z.min(), 1e-6))
+    return pts
+
+
+def ideal_detect(path, pose, cam, cfg, ts, fid, step=0.03):
+    """A perfect detector, from the geometry alone (no picture): the part of the tape inside the camera's view, as
+    a TrackResult in the car frame. ~100x faster than render + the real detector: for tests of the driving logic
+    (hypotheses, recovery, corners, speed modes). The real detector is still exercised by the other tests."""
+    from car.tracker import TrackResult
+    pts, keep_all = path if isinstance(path, tuple) else (path, np.ones(len(path), bool))
+    px, pz, psi = pose
+    dx, dz = pts[:, 0] - px, pts[:, 1] - pz
+    c, s = math.cos(psi), math.sin(psi)
+    X, Z = dx * c - dz * s, dx * s + dz * c
+    uv, depth = cam.project(np.stack([X, np.zeros_like(X), Z], 1))
+    far = float(cfg["view_far_cm"]) / 100.0
+    with np.errstate(invalid="ignore"):
+        vis = (keep_all & (depth > 0.05) & (uv[:, 0] > 6) & (uv[:, 0] < cam.width - 6) & (uv[:, 1] > 0)
+               & (uv[:, 1] < cam.height - 4) & (np.hypot(X, Z) < far))
+    res = TrackResult(ts=ts, frame_id=fid, reason="no line", metric=True, cam_yaw_deg=cam.yaw_deg,
+                      cam_pitch_deg=cam.pitch_deg)
+    if vis.sum() < 4:
+        return res
+    idx = np.nonzero(vis)[0]
+    runs = np.split(idx, np.nonzero(np.diff(idx) > 1)[0] + 1)
+    runs = [r for r in runs if len(r) >= 6]
+    if not runs:
+        return res
+    run_ = min(runs, key=lambda r: float(np.hypot(X[r], Z[r]).min()))
+    forward = np.hypot(X[run_[0]], Z[run_[0]]) <= np.hypot(X[run_[-1]], Z[run_[-1]])
+    if not forward:
+        run_ = run_[::-1]                               # ordered from the car outwards
+    P = np.stack([X[run_], Z[run_]], 1)
+    d = np.r_[0.0, np.cumsum(np.hypot(*np.diff(P, axis=0).T))]
+    t = np.r_[np.arange(0.0, d[-1], step), d[-1]]
+    P = np.stack([np.interp(t, d, P[:, 0]), np.interp(t, d, P[:, 1])], 1)
+    last = int(run_[-1])
+    nxt = last + (1 if forward else -1)
+    tape_stops = nxt < 0 or nxt >= len(pts) or not keep_all[nxt]
+    if math.hypot(*(pts[0] - pts[-1])) < 0.03 and (nxt < 0 or nxt >= len(pts)):
+        tape_stops = False                              # a closed track: the array ends, the tape does not
+    n = min(len(P), 6)
+    coef = tuple(np.polyfit(P[:n, 1], P[:n, 0], 1)) if np.ptp(P[:n, 1]) > 0.02 else (0.0, float(P[0, 0]))
+    res.found, res.reason, res.conf = True, "ok", 0.9
+    res.path_m = [(float(x), float(z)) for x, z in P]
+    res.points_m = res.path_m
+    res.coef, res.z_span = coef, (float(P[0, 1]), float(P[:, 1].max()))
+    res.end_in_view = bool(tape_stops)
+    res.offset_m = float(np.polyval(coef, 0.25))
+    res.heading_deg = float(math.degrees(math.atan(coef[0])))
+    res.visible_m = float(P[:, 1].max())
+    return res
+
+
+def run_tracked(path, tmp_path, start=(0.0, 0.0, 0.0), seconds=8.0, overrides=None, pilot=None, fast=False, head=True,
+                glare=False, render_fn=None, latency=0.12, frame_dt=0.05, seed=1, hook=None, until=None, mutate=None,
+                lap=False, true_share=None):
+    """Closed loop like core._tick with everything the tracking layer drives: the head follows `head_request`
+    (slew-limited servos, pose-aware perception, as on the car), the car may reverse, the rear wheels are mixed by
+    drive.vector_torque and an over-vectored axle turns the car tighter (`true_share`: the real share of the excess
+    wheel difference that turns the car, default = the Param the car believes, `axle_yaw_share`).
+
+    pilot: default a car.pilots.ModelBank (Param auto_model chooses). fast=True: `ideal_detect` instead of rendering
+    and the real detector. mutate(res, info) -> res: tamper with each detection before the pilot sees it (inject
+    alternatives / evidence, blank the line ...). until(info) -> True stops the run. lap=True: the path is closed;
+    the result has `lap_time` (first full lap). Returns run()'s dict plus pan / yaw traces, events and a per-tick
+    trace (t, state, phase, v, steer, err, yaw)."""
+    from car.camera_pose import ServoHistory, camera_for_pose, servo_to_pose
+    from car.drive import vector_torque, vectored_yaw_gain
+    from car.pilots import ModelBank
+    from car.tracking import head_target
+
+    cfg = Config(str(tmp_path / "sim_tracked.json"))
+    cfg.set("vision_mode", "tape")
+    cfg.set("steer_mode", "servo")
+    cfg.set("cam_calib_tilt", cfg["line_tilt"])     # the sim camera (20 deg down) IS the line view
+    cfg.set("cam_calib_pan", cfg["line_pan"])
+    for k, v in (overrides or {}).items():
+        cfg.set(k, v)
+    perception = None if fast else Perception(cfg)
+    pilot = ModelBank() if pilot is None else pilot
+    draw = render if render_fn is None else render_fn
+    hist = ServoHistory()
+    lag = float(cfg["cam_servo_lag_s"])
+
+    def pose_at(ts):
+        a = hist.at(ts, lag)
+        return None if a is None else servo_to_pose(cfg, *a)
+
+    if perception is not None:
+        perception.pose_at = pose_at
+    rng = np.random.default_rng(seed)
+    vmax, wheelbase = float(cfg["car_speed_mps"]), float(cfg["wheelbase_cm"]) / 100.0
+    min_drive = float(cfg["min_drive"])
+    share_cfg = {k: cfg[k] for k in ("steer_max_deg", "wheelbase_cm", "track_width_cm")}
+    share_cfg["axle_yaw_share"] = float(cfg["axle_yaw_share"]) if true_share is None else float(true_share)
+    line_view = (float(cfg["line_pan"]), float(cfg["line_tilt"]))
+    pan, tilt = line_view
+    px, pz, psi = start
+    rx, rz = px - wheelbase * math.sin(psi), pz - wheelbase * math.cos(psi)
+    dt, t, next_frame = 0.02, 0.0, 0.0
+    pending, res, fid, frame = [], None, 0, None
+    errs, states, speeds, ends, pans, yaws, events, trace = [], [], [], None, [], [], [], []
+    pts_all = path[0] if isinstance(path, tuple) else path
+    s_all = arc_length(pts_all)
+    i_prog, travelled, lap_time, reversed_m = None, 0.0, None, 0.0
+    hist.record(-1.0, pan, tilt)
+    while t < seconds:
+        if t >= next_frame:
+            pose = pose_at(t)
+            cam = camera_for_pose(cfg, pose) if head else CAMERA
+            if fast:
+                r = ideal_detect(path, (px, pz, psi), cam, cfg, t, fid)
+            else:
+                with using_camera(cam):
+                    frame = draw(path, (px, pz, psi), glare, rng)
+                r = perception.process(frame, t, fid)
+            pending.append((t + latency, r, (px, pz, psi)))
+            fid += 1
+            next_frame += frame_dt
+        while pending and pending[0][0] <= t:
+            _, res, seen_pose = pending.pop(0)
+            if mutate is not None:
+                res = mutate(res, dict(t=t, cfg=cfg, pilot=pilot, pose=seen_pose, path=path))
+        out = pilot.update(res, cfg, t, dt, False)
+        trk = getattr(pilot, "tracking", None)
+        if trk is not None:
+            events.extend((round(t, 2),) + tuple(e) for e in trk.pop_events())
+        info = dict(t=t, cfg=cfg, pilot=pilot, out=out, res=res, pose=(px, pz, psi), frame=frame)
+        if hook is not None:
+            hook(info)
+        if out.stop:
+            states.append(out.state)
+            ends = t
+            break
+        # the head: the tracking layer's request, else the line view
+        aim = head_target(cfg, trk.head_request, t) if (head and trk is not None) else None
+        pan_t, tilt_t = aim if aim is not None else line_view
+        step = 240.0 * dt                                      # core.CAM_SLEW_DEG_S
+        pan += float(np.clip(pan_t - pan, -step, step))
+        tilt += float(np.clip(tilt_t - tilt, -step, step))
+        hist.record(t, pan, tilt)
+        # the wheels (core._apply_motion, servo mode) and the car
+        vp = out.speed
+        if vp:
+            vp = math.copysign(max(abs(vp), min_drive), vp)
+        left, right = vector_torque(vp, out.steer, cfg, out.vector)
+        if out.vector > 0:
+            left, right = lift_stall(left, min_drive), lift_stall(right, min_drive)
+        elif vp:
+            left, right = (math.copysign(max(abs(w), min_drive), vp) for w in (left, right))
+        v = (left + right) / 200.0 * vmax
+        delta = out.steer * math.radians(float(cfg["steer_max_deg"]))
+        omega = v * math.tan(delta) / wheelbase * vectored_yaw_gain(left, right, out.steer, share_cfg)
+        mid = psi + omega * dt / 2
+        rx += v * math.sin(mid) * dt
+        rz += v * math.cos(mid) * dt
+        psi += omega * dt
+        px, pz = rx + wheelbase * math.sin(psi), rz + wheelbase * math.cos(psi)
+        if v < 0:
+            reversed_m += -v * dt
+        pilot.observe(t, dt, cfg, left, right, out.steer)
+        # progress along the path (a window ahead of the last position, so a closed path works)
+        if i_prog is None:
+            i_prog = int(np.argmin(np.hypot(pts_all[:, 0] - px, pts_all[:, 1] - pz)))
+        win = (i_prog + np.arange(-10, 40)) % len(pts_all) if lap else \
+            np.arange(max(i_prog - 10, 0), min(i_prog + 40, len(pts_all)))
+        j = int(win[np.argmin(np.hypot(pts_all[win, 0] - px, pts_all[win, 1] - pz))])
+        ds = s_all[j] - s_all[i_prog]
+        if lap and abs(ds) > s_all[-1] / 2:
+            ds -= math.copysign(s_all[-1], ds)
+        travelled += ds
+        i_prog = j
+        if lap and lap_time is None and travelled >= s_all[-1]:
+            lap_time = t
+        err = cross_track(path, (px, pz, psi))
+        errs.append(err)
+        states.append(out.state)
+        speeds.append(v)
+        pans.append(pan)
+        yaw = servo_to_pose(cfg, pan, tilt).yaw_deg
+        yaws.append(yaw)
+        tr = (out.plan or {}).get("track") or {}
+        rec = tr.get("recovery") or {}
+        trace.append({"t": round(t, 2), "state": out.state, "phase": rec.get("phase"), "v": round(v, 3),
+                      "steer": round(out.steer, 2), "err": round(err, 3), "yaw": round(yaw, 1),
+                      "corner": (tr.get("corner") or {}).get("phase"), "amb": (tr.get("hyp") or {}).get("ambiguity", 0.0)})
+        t += dt
+        if until is not None and until(info):
+            break
+        if lap and lap_time is not None:
+            break
+    return dict(err=np.array(errs), states=states, speed=np.array(speeds), end_time=ends, pose=(px, pz, psi),
+                pan=np.array(pans), yaw=np.array(yaws), events=events, trace=trace, lap_time=lap_time,
+                travelled=travelled, reversed_m=reversed_m, cfg=cfg, pilot=pilot)
