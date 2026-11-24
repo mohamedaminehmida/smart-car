@@ -13,6 +13,15 @@ point (front axle), the mean speed, the time to the end, and the pilot's CPU tim
     python tools/bench_models.py --baseline               # [T] the same without the smart tracking layer (before / after)
     python tools/bench_models.py --fast                   # [T] geometric detector, no picture: seconds instead of minutes
     python tools/bench_models.py --race                   # [T] lap times on a closed circuit: normal vs race mode
+    python tools/bench_models.py --e2e                    # [T2] the REAL car software on the simulated car (below)
+    python tools/bench_models.py --e2e --tracks zigzag90,loop --setups calibrated --modes guide,race --gaze off,on
+
+[T2] (round 5b) --e2e runs the end-to-end matrix: the whole CarCore (control tick, vision, start assist, map,
+models, tracking, gaze, obstacles) driving car/simcar.py's simulated car in simulated time (tests/e2e_drive.py), on
+the glossy floor, for every track x set-up (calibrated / fresh) x speed mode (guide at 0.30 m/s, normal, race) x
+gaze (off / on). It prints whether the car finished (stopped at the real end, or completed the loop), false ends,
+losses, the largest and rms cross-track error, the mean speed, how far it backed up and how many sharp-corner turns
+it made. About 25 min for the whole matrix on 2 cores.
 
 Since round 4 ([T]) the runs go through `sim_world.run_tracked`: the head obeys the tracking layer's requests, the
 car may reverse a few cm when the line is lost, and the rear wheels are mixed by `drive.vector_torque`. The sharp
@@ -259,6 +268,46 @@ def summary(rows):
     return "\n".join(out)
 
 
+def e2e_one(job):
+    """[T2] One end-to-end run (tests/e2e_drive.py): a summary without the core and the stepper."""
+    import e2e_drive
+    track, setup, mode, gaze = job
+    t0 = time.time()
+    s = e2e_drive.run_track(track, setup, mode, gaze)
+    s = {k: v for k, v in s.items() if k not in ("core", "stepper")}
+    s["line"], s["wall_s"] = e2e_drive.row(s), round(time.time() - t0)
+    return s
+
+
+def e2e_matrix(a):
+    """[T2] Print the end-to-end matrix (see the module docstring)."""
+    import e2e_drive
+    names = [t for t in a.tracks.split(",") if t] if a.tracks != ",".join(tracks()) else list(e2e_drive.TRACKS)
+    for t in names:
+        if t not in e2e_drive.TRACKS:
+            raise SystemExit(f"unknown end-to-end track {t} (choose from {', '.join(e2e_drive.TRACKS)})")
+    jobs = [(t, s, m, g == "on") for t in names for s in a.setups.split(",") for m in a.modes.split(",")
+            for g in a.gaze.split(",")]
+    t0 = time.time()
+    rows = []
+    if a.jobs > 1 and len(jobs) > 1:
+        with Pool(a.jobs) as pool:
+            for r in pool.imap(e2e_one, jobs):
+                rows.append(r)
+                print(r["line"], flush=True)
+    else:
+        for j in jobs:
+            rows.append(e2e_one(j))
+            print(rows[-1]["line"], flush=True)
+    ok = sum(1 for r in rows if r.get("finished"))
+    print(f"\n{ok}/{len(rows)} runs finished, {sum(1 for r in rows if r.get('false_end'))} false ends, "
+          f"{sum(r.get('losses', 0) for r in rows)} losses, in {time.time() - t0:.0f} s.")
+    if a.json:
+        with open(a.json, "w", encoding="utf-8") as f:
+            json.dump(rows, f, indent=1, default=str)
+    return rows
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--models", default=",".join(MODEL_NAMES))
@@ -272,7 +321,13 @@ def main(argv=None):
     ap.add_argument("--baseline", action="store_true", help="[T] without the smart tracking layer (as before round 4)")
     ap.add_argument("--fast", action="store_true", help="[T] geometric detector instead of the rendered picture")
     ap.add_argument("--race", action="store_true", help="[T] lap times on the closed circuit: guide / normal / race")
+    ap.add_argument("--e2e", action="store_true", help="[T2] end-to-end matrix: the real CarCore on the simulated car")
+    ap.add_argument("--setups", default="calibrated,fresh", help="[T2] --e2e: calibrated, fresh")
+    ap.add_argument("--modes", default="guide,normal,race", help="[T2] --e2e: guide, normal, race")
+    ap.add_argument("--gaze", default="off,on", help="[T2] --e2e: off, on")
     a = ap.parse_args(argv)
+    if a.e2e:
+        return e2e_matrix(a)
     if a.quick:
         a.detector, a.safety = "birdseye", "50"
     models = [m for m in a.models.split(",") if m]

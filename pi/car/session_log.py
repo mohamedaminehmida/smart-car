@@ -500,6 +500,11 @@ class SessionRecorder:
             safety = _cfg(cfg, "auto_safety")
             base = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + \
                 f"_{_slug(model)}_s{'NA' if safety is None else _slug(safety)}"
+            # [U] test presets: the run is tagged with the presets it started with (car/presets.py)
+            preset = getattr(self.core, "active_preset", None)
+            preset = preset if isinstance(preset, dict) else None
+            if preset and preset.get("tag"):
+                base += "_p-" + re.sub(r"[^A-Za-z0-9.\-]+", "-", str(preset["tag"]))[:40]
             name, k = base, 2
             taken = {s.name for s in self._pending}
             while name in taken or os.path.exists(os.path.join(self.root, name)):
@@ -512,9 +517,12 @@ class SessionRecorder:
                     "telemetry_hz": TELEMETRY_HZ, "fps": self._fps(), "videos": list(self._videos()),
                     "state": "recording", "format": FORMAT_VERSION,
                     "detector_log": self._det_on(),
+                    "preset": json.loads(_dumps(preset)) if preset else None,     # [U] a copy, as it was at the start
                     "config": cfg.as_dict()}
             meta["config_diff"] = config_diff(meta["config"])
             meta["calibration"] = calibration_state(self.core)
+            # [C] the last "Check my setup" result (camera, picture, tape, calibration, servos) before this run
+            meta["self_test"] = getattr(getattr(self.core, "selftest", None), "last", None)
             s = _Session(name, os.path.join(self.root, name), now, meta, self._fps(), self._videos(),
                          60.0 * float(_cfg(cfg, "session_max_min", 15)))
             # the seconds before engaging (list() of a deque is atomic: the vision / control threads may append)
@@ -540,7 +548,9 @@ class SessionRecorder:
                     s.lines.append(("detector", row))
                     s.det_rows += 1
             s.lines.append(("events", {"t": 0.0, "kind": "session", "text": f"Autopilot engaged ({model}, safety "
-                                       f"{'-' if safety is None else safety}). Recording {name}.", "level": "info"}))
+                                       f"{'-' if safety is None else safety}"
+                                       + (f", preset {preset['name']}" if preset else "")
+                                       + f"). Recording {name}.", "level": "info"}))
             self._seen_event = self._last_event_id()
             self._cur = s
             self._pending.append(s)
@@ -745,6 +755,9 @@ class SessionRecorder:
                "speed": _r(c.speed, 1), "steer": _r(c.steer, 3), "wheels": [_r(w, 1) for w in c.wheels],
                "nitro": bool(c.nitro_active), "blocked": bool(c.blocked), "estop": bool(c.estop), "link": bool(c.link_ok),
                "pan": _r(c.pan, 1), "tilt": _r(c.tilt, 1)}
+        man = getattr(c, "maneuvers", None)             # [M] go around an obstacle / join a line (car/maneuvers.py)
+        if man is not None and man.active:
+            row["maneuver"] = man.snapshot()
         plan = c.plan or {}
         if plan:
             p = {}
@@ -1051,6 +1064,7 @@ class SessionRecorder:
         s.last_imgs = None
         self._close_videos(s)
         summary = {"name": s.name, "start": s.meta.get("start"), "model": s.meta.get("model"),
+                   "preset": (s.meta.get("preset") or {}).get("name"),     # [U]
                    "safety": s.meta.get("safety"), "duration_s": s.end["t"] if s.end else None,
                    "end_reason": s.end["reason"] if s.end else "unknown", "end_text": s.end["text"] if s.end else "",
                    "frames_in": s.frames_in, "frames_written": s.frames_written, "frames_dropped": s.frames_dropped,
@@ -1076,7 +1090,7 @@ class SessionRecorder:
         except OSError as e:
             print("session summary error:", repr(e))
         self.last = {k: summary[k] for k in ("name", "duration_s", "end_reason", "end_text", "mean_speed_pct",
-                                             "max_abs_offset_cm", "frames_dropped")}
+                                             "max_abs_offset_cm", "frames_dropped", "time_searching_s", "preset")}
         self.finished += 1
         self._cleanup()
         # only now is this session "done": flush() must not return before the old sessions are pruned
@@ -1235,6 +1249,7 @@ def describe(root, name, active=None):
     except OSError:
         pass
     d = {"name": name, "start": meta.get("start") or name[:15], "model": meta.get("model"), "safety": meta.get("safety"),
+         "preset": (meta.get("preset") or {}).get("name"),       # [U] test presets
          "size_mb": round(size / 1e6, 1), "files": sorted(files), "active": name == active}
     if summ:
         d.update({k: summ.get(k) for k in ("duration_s", "end_reason", "end_text", "mean_speed_pct", "max_speed_pct",

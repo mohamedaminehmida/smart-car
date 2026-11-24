@@ -1,0 +1,34 @@
+{
+  "group": "Start from rest",
+  "order": 35,
+  "about": "The rear motors need about 30 % to start from rest and about 18 % to keep rolling: a short burst unsticks the car. Compare how the car leaves the start (does it hesitate, jump, leave the tape?).",
+  "presets": [
+    {
+      "id": "start_default", "name": "Default kick", "short": "kick",
+      "description": "As shipped: a 45 % burst for 0.2 s when a wheel starts from rest, then the planned speed. The reference.",
+      "params": {"start_mode": "kick", "start_kick_pct": 45, "start_kick_ms": 200, "start_shimmy_deg": 12,
+                 "min_drive": 18}
+    },
+    {
+      "id": "start_kick_strong", "name": "Stronger kick", "short": "kick-strong",
+      "description": "58 % for 0.26 s: for a car that hesitates or stalls at the start (low battery, rough floor). Watch for a jump forward off the line.",
+      "params": {"start_mode": "kick", "start_kick_pct": 58, "start_kick_ms": 260, "min_drive": 18}
+    },
+    {
+      "id": "start_kick_soft", "name": "Softer kick", "short": "kick-soft",
+      "description": "38 % for 0.15 s: less lurch when the car starts on the tape. Watch for 'stuck' warnings (the car does not move).",
+      "params": {"start_mode": "kick", "start_kick_pct": 38, "start_kick_ms": 150, "min_drive": 18}
+    },
+    {
+      "id": "start_shimmy", "name": "Shimmy", "short": "shimmy",
+      "description": "The burst while the front wheels wiggle 14 deg: unsticks with less lurch forward. Watch the heading right after the start.",
+      "params": {"start_mode": "shimmy", "start_kick_pct": 45, "start_kick_ms": 220, "start_shimmy_deg": 14,
+                 "min_drive": 18}
+    },
+    {
+      "id": "start_off", "name": "No start help", "short": "nokick",
+      "description": "Diagnostic: no burst at all. Shows whether the kick is really needed; expect the car to stand still at low autopilot speeds.",
+      "params": {"start_mode": "off", "min_drive": 18}
+    }
+  ]
+}

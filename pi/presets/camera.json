@@ -1,0 +1,99 @@
+{
+  "group": "Camera",
+  "order": 50,
+  "about": "Where the camera head looks. Auto view needs a calibrated camera and is recomputed when the autopilot starts. Check the Camera view before each run: no windows or walls at the top.",
+  "presets": [
+    {
+      "id": "cam_default",
+      "name": "Default (auto view, gaze off)",
+      "short": "cam-def",
+      "description": "As shipped: the line view computed from the geometry (45 cm look-ahead at least), the head does not move while driving.",
+      "params": {
+        "auto_view": true,
+        "view_look_min_cm": 70,
+        "view_far_limit_cm": 150,
+        "auto_gaze": false,
+        "gaze_max_deg": 25,
+        "gaze_look_cm": 50,
+        "gaze_closeup_deg": 10
+      }
+    },
+    {
+      "id": "cam_fixed",
+      "name": "Auto view off",
+      "short": "fixedview",
+      "description": "Uses your saved Line view (Camera card) instead of the computed one. Compare the picture, the blind zone and the walls in view with the default.",
+      "params": {
+        "auto_view": false,
+        "auto_gaze": false
+      }
+    },
+    {
+      "id": "cam_gaze",
+      "name": "Gaze on",
+      "short": "gaze",
+      "description": "The autopilot turns the head into bends, looks closer in glare and around when the line is lost. Not yet tried on the car: low speed, watch for head jitter.",
+      "params": {
+        "auto_view": true,
+        "auto_gaze": true,
+        "gaze_max_deg": 25,
+        "gaze_look_cm": 50,
+        "gaze_closeup_deg": 10
+      }
+    },
+    {
+      "id": "cam_gaze_wide",
+      "name": "Gaze, turns further",
+      "short": "gaze-wide",
+      "description": "Gaze that turns up to 35 deg into bends and aims closer (40 cm). For tight curves seen too late; watch for the near line leaving the picture.",
+      "params": {
+        "auto_view": true,
+        "auto_gaze": true,
+        "gaze_max_deg": 35,
+        "gaze_look_cm": 40,
+        "gaze_closeup_deg": 15
+      }
+    },
+    {
+      "id": "cam_look_closer",
+      "name": "Look closer",
+      "short": "closer",
+      "description": "Steeper auto view (30-54 cm ahead): bigger tape, fewer walls and reflections, but less look-ahead (the speed plan slows down). Use at guide speeds.",
+      "params": {
+        "auto_view": true,
+        "view_look_min_cm": 30,
+        "view_far_limit_cm": 60
+      }
+    },
+    {
+      "id": "cam_look_further",
+      "name": "Look further",
+      "short": "further",
+      "description": "Flatter auto view (75 cm ahead at least): sees bends earlier, for faster runs, but more floor reflections and walls. Watch the top of the Camera view.",
+      "params": {
+        "auto_view": true,
+        "view_look_min_cm": 75,
+        "view_far_limit_cm": 250
+      }
+    },
+    {
+      "id": "e2e_look_70",
+      "name": "Look 70 cm ahead",
+      "short": "look70",
+      "description": "Auto view sees at least 70 cm ahead (default 45). The simulator found 45 cm too short: bends lost, stops at holes, boxes unseen. Press Auto view after applying.",
+      "params": {
+        "view_look_min_cm": 70
+      }
+    },
+    {
+      "id": "e2e_flat_view",
+      "name": "Old flat line view",
+      "short": "flat",
+      "description": "Auto view off, head at the saved line view (tilt 120): sees far (bends, holes, boxes) but also walls and window reflections. Compare with Auto view.",
+      "params": {
+        "auto_view": false,
+        "line_tilt": 120
+      }
+    }
+  ]
+}

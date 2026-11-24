@@ -175,10 +175,10 @@ class GroundMotion:
             inside = (wq > 1e-6) & (u >= 1) & (u < hw - 1) & (v >= 1) & (v < hh - 1)
             ui = np.clip(np.nan_to_num(u), 0, hw - 1).astype(np.intp)
             vi = np.clip(np.nan_to_num(v), 0, hh - 1).astype(np.intp)
-            cost = np.where(inside, ref[2][vi, ui], np.nan)
+            cost = np.where(inside, ref[2][vi, ui], 0.0)      # ([P3] = nansum of the NaN-padded costs, cheaper)
             n_in = inside.sum(2)
             with np.errstate(invalid="ignore"):
-                mean = np.where(n_in >= 0.6 * inside.shape[2], np.nansum(cost, 2) / np.maximum(n_in, 1), np.nan)
+                mean = np.where(n_in >= 0.6 * inside.shape[2], cost.sum(2) / np.maximum(n_in, 1), np.nan)
             if not np.isfinite(mean).any():
                 continue
             per_d = np.nanmin(np.where(np.isfinite(mean), mean, np.inf), 0)       # best yaw for each distance

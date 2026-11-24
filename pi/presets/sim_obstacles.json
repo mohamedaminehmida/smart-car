@@ -1,0 +1,70 @@
+{
+ "group": "Simulator: obstacles",
+ "order": 91,
+ "about": "Simulator only (python server.py --sim): boxes with and without an arrow sign for the 'Go around' obstacle mode, and start positions beside the tape for 'Join a line'. They do nothing on the real car.",
+ "presets": [
+  {
+   "id": "simo_box",
+   "name": "Sim: box, no arrow",
+   "short": "sbox",
+   "description": "Simulator only: straight tape, a cardboard box 90 cm ahead, no sign on it. With 'Go around' the car must pass on the default side.",
+   "params": {
+    "sim_track": "straight",
+    "sim_obstacle_cm": 90,
+    "sim_obstacle_arrow": "none",
+    "sim_start_side_cm": 0,
+    "sim_start_yaw_deg": 0
+   }
+  },
+  {
+   "id": "simo_left",
+   "name": "Sim: box, arrow LEFT",
+   "short": "sleft",
+   "description": "Simulator only: the box carries a white sheet with a black arrow pointing left. The car must pass on the left.",
+   "params": {
+    "sim_track": "straight",
+    "sim_obstacle_cm": 90,
+    "sim_obstacle_arrow": "left",
+    "sim_start_side_cm": 0,
+    "sim_start_yaw_deg": 0
+   }
+  },
+  {
+   "id": "simo_right",
+   "name": "Sim: box, arrow RIGHT",
+   "short": "sright",
+   "description": "Simulator only: the box carries an arrow pointing right. The car must pass on the right.",
+   "params": {
+    "sim_track": "straight",
+    "sim_obstacle_cm": 90,
+    "sim_obstacle_arrow": "right",
+    "sim_start_side_cm": 0,
+    "sim_start_yaw_deg": 0
+   }
+  },
+  {
+   "id": "simo_beside",
+   "name": "Sim: car 30 cm beside the tape",
+   "short": "sbeside",
+   "description": "Simulator only: no box, the car starts 30 cm to the right of the tape, parallel to it. Press 'Join a line' (J).",
+   "params": {
+    "sim_track": "straight",
+    "sim_obstacle_cm": 0,
+    "sim_start_side_cm": 30,
+    "sim_start_yaw_deg": 0
+   }
+  },
+  {
+   "id": "simo_away",
+   "name": "Sim: car turned away from the tape",
+   "short": "saway",
+   "description": "Simulator only: the car starts 35 cm left of the tape, turned 120 deg away from it. 'Join a line' must turn round to find it.",
+   "params": {
+    "sim_track": "straight",
+    "sim_obstacle_cm": 0,
+    "sim_start_side_cm": -35,
+    "sim_start_yaw_deg": -120
+   }
+  }
+ ]
+}

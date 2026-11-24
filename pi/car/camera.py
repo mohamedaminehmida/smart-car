@@ -148,6 +148,12 @@ class CameraSource(threading.Thread):
         self.error = ""
         self.info = {}       # sensor model, sensor mode, crop and the resulting field of view (picamera2)
         self._metas = deque(maxlen=8)    # (frame id, sensor metadata) of the last frames
+        # [E] kind "sim": the simulated car world (car/simcar.py) that renders the frames; ground truth for tests
+        self.sim = None
+        if kind == "sim":
+            from .simcar import SimCar, sim_camera_info
+            self.sim = SimCar(track=cfg["sim_track"], cfg=cfg)
+            self.info = sim_camera_info(self.sim)
 
     # -- consumer API ------------------------------------------------------
     def wait_frame(self, last_id, timeout=0.5):
@@ -185,7 +191,7 @@ class CameraSource(threading.Thread):
     # -- backends ----------------------------------------------------------
     def run(self):
         order = {"auto": ("picamera2", "opencv"), "picamera2": ("picamera2",),
-                 "opencv": ("opencv",), "synthetic": ("synthetic",)}[self.kind]
+                 "opencv": ("opencv",), "synthetic": ("synthetic",), "sim": ("sim",)}[self.kind]
         for name in order:
             # The Pi camera may be busy for a moment (a previous run still closing): retry before giving up.
             # Falling back to a generic OpenCV capture on a CSI camera gives wrong colours, so it is the last resort.
@@ -326,6 +332,11 @@ class CameraSource(threading.Thread):
                 self._publish(frame)
         finally:
             cap.release()
+
+    def _run_sim(self):
+        """[E] The simulated car's camera (car/simcar.py): frames rendered from the car's pose and head."""
+        from .simcar import run_camera
+        run_camera(self, self.sim)
 
     def _run_synthetic(self):
         """Development only: a white tape curve scrolling over a grey floor."""

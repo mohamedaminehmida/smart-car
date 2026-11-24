@@ -1,0 +1,38 @@
+{
+  "group": "Recovery",
+  "order": 60,
+  "about": "What the car does when it loses the line. Test by covering the camera for a second or lifting the tape at a bend, always at guide speed, nobody behind the car.",
+  "presets": [
+    {
+      "id": "rec_default", "name": "Default (reverse 8 cm, arc on)", "short": "rec-def",
+      "description": "As shipped: stop, look towards the remembered turn, back up at most 8 cm after a beep, then arc towards the line (30 cm), else wait 15 s with an alert.",
+      "params": {"recover_enabled": true, "recover_reverse_cm": 8, "recover_arc_cm": 30, "recover_wait_s": 15,
+                 "recover_head": true, "track_smart": true}
+    },
+    {
+      "id": "rec_no_reverse", "name": "Reverse off", "short": "norev",
+      "description": "Never backs up (safest with a person behind the car). Watch whether looking and arcing alone still find the line.",
+      "params": {"recover_enabled": true, "recover_reverse_cm": 0, "recover_arc_cm": 30}
+    },
+    {
+      "id": "rec_no_arc", "name": "Arc off", "short": "noarc",
+      "description": "Looks and may back up 8 cm, but never creeps forward blind on an arc. Compare how often it finds the line again.",
+      "params": {"recover_enabled": true, "recover_reverse_cm": 8, "recover_arc_cm": 0}
+    },
+    {
+      "id": "rec_look_only", "name": "Stop and look only", "short": "lookonly",
+      "description": "No reverse, no arc: stops, turns the head, waits with an alert. The most predictable; you put the car back on the line by hand.",
+      "params": {"recover_enabled": true, "recover_reverse_cm": 0, "recover_arc_cm": 0, "recover_head": true}
+    },
+    {
+      "id": "rec_old", "name": "Old behaviour", "short": "rec-old",
+      "description": "Recovery off: creeps and searches, then the autopilot switches off (before round 4). Shows what the new recovery gains.",
+      "params": {"recover_enabled": false}
+    },
+    {
+      "id": "rec_simple_memory", "name": "Simple route memory", "short": "nosmart",
+      "description": "Competing line hypotheses off (the earlier 4-rejections rule). For a car that hesitates at real turns or switches to reflections; compare the route chosen.",
+      "params": {"track_smart": false}
+    }
+  ]
+}

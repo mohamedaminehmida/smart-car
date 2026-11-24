@@ -1,0 +1,32 @@
+{
+  "group": "Autopilot model",
+  "order": 20,
+  "about": "The following models only (speed untouched: pick one Speed preset, e.g. Guide 0.30, and keep it for every model so only the model changes). Same start point, same track, 2-3 runs each.",
+  "presets": [
+    {
+      "id": "model_hybrid", "name": "Hybrid", "short": "hybrid",
+      "description": "Default model: predictive steering, pure pursuit in sharp corners. The reference for the others; watch the offset in bends and the steering reversals.",
+      "params": {"vision_mode": "tape", "auto_model": "hybrid"}
+    },
+    {
+      "id": "model_pursuit", "name": "Pure pursuit", "short": "pursuit",
+      "description": "The previous autopilot: aims at a point on the line ahead. Simple and steady; usually cuts corners a little, so watch the offset in bends.",
+      "params": {"vision_mode": "tape", "auto_model": "pursuit"}
+    },
+    {
+      "id": "model_predictive", "name": "Predictive", "short": "predictive",
+      "description": "Tries ~100 steering plans over the next 40 cm every frame and drives the best. Smoothest in the simulator; watch for late reactions in sharp bends.",
+      "params": {"vision_mode": "tape", "auto_model": "predictive"}
+    },
+    {
+      "id": "model_stanley", "name": "Stanley", "short": "stanley",
+      "description": "Corrects the front axle's distance and angle to the line. Precise on straights; watch for weaving (left-right steering) at low speed.",
+      "params": {"vision_mode": "tape", "auto_model": "stanley"}
+    },
+    {
+      "id": "model_cautious", "name": "Cautious", "short": "cautious",
+      "description": "Slow, stops and looks when unsure. For bad light or strong reflections: it should lose the line least, but takes longest. Count the stops.",
+      "params": {"vision_mode": "tape", "auto_model": "cautious"}
+    }
+  ]
+}

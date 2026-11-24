@@ -470,14 +470,17 @@ class PredictiveModel(MapPilot):
       * steering changes (smoothness), sideways acceleration above the profile's limit,
       * minus a small reward for speed (progress).
     numpy-vectorised (the cost on every other step, against <= 36 reference points); re-planned on every new camera
-    frame and at least every REPLAN_TICKS ticks, otherwise the last plan is kept."""
+    frame (and at least every REPLAN_S without one, or when the speed limit drops), otherwise the last plan is kept.
+    [T3] It used to re-plan every other 50 Hz tick: ~90 % of the control tick's CPU (3.4 ms mean / 6.1 ms p95 on the
+    dev machine, ~3x that on the Pi: over the 20 ms budget at p95), for plans that only change when the camera
+    brings news (6-15 frames per second); between frames the steering still slews and the speed limit applies."""
     name = "predictive"
     HORIZON_S = 0.8
     HORIZON_M = 0.40     # ... but at least this much travel (slow car: a bend needs planning over its length)
     N_STEPS = 16
     VIEW_M = 0.15        # the point at the bottom of the camera view (beyond the front axle) is also scored ...
     W_POINTS = (0.6, 1.0, 1.0)   # ... weights of the rear wheel, the front axle and that view point
-    REPLAN_TICKS = 2
+    REPLAN_S = 0.12      # [T3] re-plan at least this often without a new frame (was every other tick)
     N_U = 9
     SPEEDS = (1.0, 0.8, 0.6)
     E0 = 0.03            # m: sideways error scale
@@ -495,6 +498,7 @@ class PredictiveModel(MapPilot):
         self.best = None          # (u1, u2, v, cost, mean error)
         self.ticks = 0
         self.last_frame = None
+        self.plan_t, self.plan_vcap = -1e9, None
 
     def _control(self, ref, res, cfg, prof, now, dt, nitro, memory):
         geo = self._geometry(ref)
@@ -503,9 +507,10 @@ class PredictiveModel(MapPilot):
                                                              / float(cfg["car_speed_mps"]) * 100.0)))
         fid = self.map.last_id
         self.ticks += 1
-        if self.best is None or fid != self.last_frame or self.ticks >= self.REPLAN_TICKS:
+        dropped = self.plan_vcap is not None and v_cap < 0.8 * self.plan_vcap
+        if self.best is None or fid != self.last_frame or now - self.plan_t >= self.REPLAN_S or dropped:
             self.best = self._optimise(ref, cfg, prof, v_cap, nitro)
-            self.ticks, self.last_frame = 0, fid
+            self.ticks, self.last_frame, self.plan_t, self.plan_vcap = 0, fid, now, v_cap
         u1, u2, v, cost, err = self.best
         vmax = float(cfg["car_speed_mps"])
         v = min(v, v_cap) if not nitro else v_cap

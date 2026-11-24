@@ -63,6 +63,9 @@ class TrackResult:
                                                    # above_floor_edge, top_start, width_ok, blur, ... (perception.py)
     floor_limit_v: Optional[float] = None          # image row (full-frame px) above which the picture is not floor
     blur: float = 0.0                              # 0 sharp .. 1 heavy motion blur
+    # --- [M] obstacle mode "go around" (car/maneuvers.py): arrow sign searched while Vision.arrow_scan is set ----
+    arrow: Optional[dict] = None                   # {"dir": "left" | "right", "score", "box"} (car/arrows.py)
+    arrow_checked: bool = False                    # this frame was searched for an arrow
 
 
 class LineTracker:

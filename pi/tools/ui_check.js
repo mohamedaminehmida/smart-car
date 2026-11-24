@@ -46,11 +46,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     // it may engage: then a session must be recording, and switching off must save it.
     const before = await page.$$eval("#sessList .sess-item", (els) => els.length);
     await page.click("#btnAuto");
-    await sleep(900);
-    const toasts = await page.$$eval(".toast", (els) => els.map((e) => e.textContent));
-    const engaged = await page.evaluate(() => window.G7.snap.mode === "auto");
+    // off the Line view the head goes there first and the autopilot starts once the line is steady (or gives up after 4 s)
+    let engaged = false;
+    const toasts = [];
+    for (let i = 0; i < 30 && !engaged; i++) {          // up to 6 s; toasts fade, so collect them while waiting
+      await sleep(200);
+      for (const t of await page.$$eval(".toast", (els) => els.map((e) => e.textContent))) if (!toasts.includes(t)) toasts.push(t);
+      engaged = await page.evaluate(() => window.G7.snap.mode === "auto");
+    }
     if (!engaged) {
-      ok("autopilot refuses without a line", toasts.some((t) => /No steady line/i.test(t)), JSON.stringify(toasts.slice(-2)));
+      ok("autopilot refuses without a line", toasts.some((t) => /No steady line|sees no steady line/i.test(t)), JSON.stringify(toasts.slice(-2)));
       const sub = await page.textContent("#autoSub");
       ok("autopilot subtitle shows the line state", /tape|Ready/.test(sub), `(${sub})`);
     } else {

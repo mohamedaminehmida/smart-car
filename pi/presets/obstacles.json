@@ -1,0 +1,106 @@
+{
+ "group": "Obstacles",
+ "order": 65,
+ "about": "What the car does at an obstacle standing ON the tape. Use a cardboard box (about 20 cm wide), free floor on both sides, guide speed, nobody near the car. 'Join a line' (button J) is tested apart: put the car 20-40 cm beside the tape.",
+ "presets": [
+  {
+   "id": "obs_wait",
+   "name": "Wait (default)",
+   "short": "obs-wait",
+   "description": "As before: the car stops in front of the obstacle and drives on when it is taken away. The reference for the other buttons.",
+   "params": {
+    "obstacle_action": "wait"
+   }
+  },
+  {
+   "id": "obs_around",
+   "name": "Go around (arrow, else right)",
+   "short": "around",
+   "description": "Checks the obstacle 3 times, looks for an arrow on it, passes on that side (right without arrow), merges back. Watch the side clearance and the way back.",
+   "params": {
+    "obstacle_action": "bypass",
+    "bypass_default_side": "right",
+    "bypass_arrow_scan": true,
+    "bypass_margin_cm": 10,
+    "bypass_reverse_max_cm": 20,
+    "bypass_gap_cm": 40,
+    "maneuver_speed_mps": 0.15
+   }
+  },
+  {
+   "id": "obs_around_left",
+   "name": "Go around (arrow, else left)",
+   "short": "aroundL",
+   "description": "Same, but passes on the LEFT when the obstacle carries no arrow. Compare both sides on your floor (windows, reflections).",
+   "params": {
+    "obstacle_action": "bypass",
+    "bypass_default_side": "left",
+    "bypass_arrow_scan": true,
+    "bypass_margin_cm": 10,
+    "bypass_reverse_max_cm": 20,
+    "bypass_gap_cm": 40,
+    "maneuver_speed_mps": 0.15
+   }
+  },
+  {
+   "id": "obs_no_arrow",
+   "name": "Go around, no arrow reading",
+   "short": "noarrow",
+   "description": "Skips the 3 s arrow search: always the default side (right), at once. To time the manoeuvre without the head scan.",
+   "params": {
+    "obstacle_action": "bypass",
+    "bypass_default_side": "right",
+    "bypass_arrow_scan": false,
+    "bypass_margin_cm": 10,
+    "bypass_reverse_max_cm": 20,
+    "bypass_gap_cm": 40,
+    "maneuver_speed_mps": 0.15
+   }
+  },
+  {
+   "id": "obs_wide",
+   "name": "Go around, wider berth",
+   "short": "obs-wide",
+   "description": "15 cm of side clearance instead of 10 (the car goes further out and may back up more). Use it if the car passes too close.",
+   "params": {
+    "obstacle_action": "bypass",
+    "bypass_default_side": "right",
+    "bypass_arrow_scan": true,
+    "bypass_margin_cm": 15,
+    "bypass_reverse_max_cm": 30,
+    "bypass_gap_cm": 40,
+    "maneuver_speed_mps": 0.15
+   }
+  },
+  {
+   "id": "obs_no_reverse",
+   "name": "Go around, never back up",
+   "short": "obs-norev",
+   "description": "Never reverses: if the car stopped too close to swing out it says so and waits. Safest with a person behind the car.",
+   "params": {
+    "obstacle_action": "bypass",
+    "bypass_default_side": "right",
+    "bypass_arrow_scan": true,
+    "bypass_margin_cm": 10,
+    "bypass_reverse_max_cm": 0,
+    "bypass_gap_cm": 40,
+    "maneuver_speed_mps": 0.15
+   }
+  },
+  {
+   "id": "obs_slow",
+   "name": "Go around, slower (0.10 m/s)",
+   "short": "obs-slow",
+   "description": "Manoeuvre speed 0.10 m/s instead of 0.15: more camera frames per centimetre. Try it if the car loses the tape on the way back.",
+   "params": {
+    "obstacle_action": "bypass",
+    "bypass_default_side": "right",
+    "bypass_arrow_scan": true,
+    "bypass_margin_cm": 10,
+    "bypass_reverse_max_cm": 20,
+    "bypass_gap_cm": 40,
+    "maneuver_speed_mps": 0.1
+   }
+  }
+ ]
+}

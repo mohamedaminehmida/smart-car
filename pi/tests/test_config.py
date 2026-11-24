@@ -31,3 +31,14 @@ def test_unknown_or_broken_files_do_not_stop_the_car(tmp_path):
     p = str(tmp_path / "bad.json")
     open(p, "w").write("{not json")
     assert Config(p)["vision_mode"] == "tape"
+
+
+def test_round5_defaults_reach_old_files_but_team_choices_and_measurements_stay(tmp_path):
+    p = str(tmp_path / "v6.json")
+    write(p, {"_version": 6, "view_look_min_cm": 45, "guide_speed_mps": 0.35, "cam_servo_lag_s": 0.08})
+    c = Config(p)
+    assert c["view_look_min_cm"] == 70 and c["guide_speed_mps"] == 0.30 and c["cam_servo_lag_s"] == 0.15
+    write(p, {"_version": 6, "view_look_min_cm": 50, "guide_speed_mps": 0.4, "cam_servo_lag_s": 0.08,
+              "cam_calib_done": 31})
+    c = Config(p)                                      # chosen values and a calibrated lag are kept
+    assert c["view_look_min_cm"] == 50 and c["guide_speed_mps"] == 0.4 and c["cam_servo_lag_s"] == 0.08

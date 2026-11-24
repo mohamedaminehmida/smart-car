@@ -93,6 +93,7 @@ RETRY_STEP_PCT = 8.0      # each stall retry kicks this much harder ...
 RETRY_MAX_PCT = 90.0      # ... up to this
 RETRY_COOLDOWN_S = 0.5    # after a kick, wait at least this long before the next one
 RETRY_RESET_S = 1.0       # the car rolling this long forgets the past retries
+SEEN_MOVING_S = 1.0       # [E] seen moving this recently: not stuck (the odometry may doubt for a moment)
 ALERT_TEXT = ("Car does not move: check the battery, or raise 'Min. motor power' / 'Start kick power' "
               "(Tuning > Speed).")
 
@@ -140,6 +141,7 @@ class StartAssist:
         self.alert = None            # text for the UI, taken with pop_alert()
         self._stall_since = None
         self._moving_since = None
+        self._seen_moving = -1e9
         self._last_kick = -1e9
         self._gave_up = False
 
@@ -263,6 +265,8 @@ class StartAssist:
     def _watch_stall(self, active, cmds, kick_pct, hold, max_retries, stall_s, moving):
         """Powered but the floor does not move: kick again (harder), then give up with one alert."""
         powered = any(m >= 0.5 for m in cmds)
+        if moving is True:
+            self._seen_moving = self.t
         if moving is True and powered:
             if self._moving_since is None:
                 self._moving_since = self.t
@@ -276,6 +280,12 @@ class StartAssist:
             return
         if moving is not False or any(w.t0 is not None for w in active):
             self._stall_since = None                     # unknown, rolling, or a kick in progress: no verdict
+            return
+        if self.t - self._seen_moving < SEEN_MOVING_S:
+            # [E] A stuck car never reads "moving"; a rolling one over a glossy floor sometimes reads "standing" for a
+            # frame or two (still reflections). Simulator, round 5: the rolling car was kicked again and again
+            # (speed surges to 0.3 m/s) and finally "car does not move" was raised.
+            self._stall_since = None
             return
         if self._stall_since is None:
             self._stall_since = self.t

@@ -94,6 +94,20 @@ candidates, alternatives and verdict. `tests/test_real_replay.py` runs the same 
 minimum thresholds: raise them when a detector gets better. `tools/label_real.py` rebuilds the labels from their
 source (`tests/data/real/label_source.py`) and draws check sheets.
 
+## CPU benchmark on the Pi (`bench_cpu.py`, round 5b)
+
+```bash
+python tools/bench_cpu.py                 # on the Pi: real videos + simulator, prints a "BENCH ..." line to paste back
+python tools/bench_cpu.py --quick         # 2 videos, 8 s of simulator
+python tools/bench_cpu.py --compare       # also with Param vision_fast off (the full slow path)
+python tools/bench_cpu.py --cpu-clock     # dev PC shared with other programs: per-thread CPU time, 1 OpenCV thread
+```
+
+Per stage (mean / 95th percentile, ms): capture copy, visual odometry, floor limit, every tape detector stage
+(`perception.tape.*`), obstacles (one frame in 3), the console's overlay drawing and JPEG; then, in the simulator,
+the vision step and the 50 Hz control tick stage by stage, and the console's state message. `--set KEY=VALUE`
+tries a setting (e.g. `tape_proc_height=240`), `--json FILE` keeps all the numbers.
+
 ## Comparing the following models in the simulator
 
 ```bash
@@ -116,3 +130,8 @@ compare the models by eye; `--json FILE` saves the numbers. Needs only numpy + O
   confident straight tape, the tape's known width gives the camera angle and the lens height for a few candidate
   fields of view, next to what the run's saved calibration measured for the tape's width. Example (first real run):
   saved calibration -> the 5 cm tape measures 9.3 cm; with a 52 deg field of view the camera looks 34 deg down from 9.3 cm.
+* `calib_replay.py <calibration log folder | its zip>` ([C], round 5): re-runs the smart calibration's solver
+  (`car/calib_solve.py`, the same code as on the car) on a log the car saved (`pi/recordings/calibration/`, "Download
+  calibration log" in the dialog), and prints the logged result next to the replayed one with every attempt and why
+  it was refused. `--remeasure` measures the tape again in the saved pictures (to test a change of `car/tapecal.py`),
+  `--tape` / `--ruler` / `--fov DEG SIGMA` / `--no-relaxed` answer "what if", `--json` writes the reports.

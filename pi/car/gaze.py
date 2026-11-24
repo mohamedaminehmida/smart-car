@@ -136,6 +136,7 @@ class GazeController:
 
     def __init__(self):
         self.paused_until = 0.0
+        self.requests_ok = False   # [T3] the autopilot was engaged after the last manual camera command
         self.reset()
 
     def reset(self):
@@ -171,6 +172,7 @@ class GazeController:
     def manual(self, now):
         """The user moved the camera by hand: leave the head alone for a while."""
         self.paused_until = now + PAUSE_S
+        self.requests_ok = False
 
     def _watch_quality(self, res, pilot):
         """Filter clutter, glare and confidence over the new frames (one noisy frame must not move the head)."""
@@ -205,7 +207,15 @@ class GazeController:
         if self._bv is None or self._bv[0] != key:
             # never flatter... never STEEPER than what 70 % of the cruise speed needs: the car is about to speed up
             v_view = max(v, 0.7 * viewpoint.cruise_speed_mps(cfg))
-            cond = {"floor_limit_m": self.floor_m} if self.floor_m else None
+            # [T2] (round 5b, end-to-end simulator) the perception's floor limit may make the view STEEPER to keep
+            # walls out of the picture, but never shorter than the look-ahead the car needs: on the glossy floor
+            # it read 21-28 cm (window reflections taken for the wall), the head tilted 14 deg down, the camera saw
+            # 25 cm of tape and lost the S-bends ("gaze on" worse than off). A wall nearer than that is an obstacle
+            # for the obstacle detector, not a view limit.
+            floor = self.floor_m
+            if floor:
+                floor = max(floor, viewpoint.look_distance_m(cfg, v_view) / 0.9)
+            cond = {"floor_limit_m": floor} if floor else None
             pan, tilt, self.view = viewpoint.best_view(cfg, v_view, cond)
             self._bv = (key, pan, tilt)
         _, pan, tilt = self._bv
@@ -277,6 +287,14 @@ class GazeController:
         request: engineer [T]'s `core.head_request` (see the module docstring)."""
         self._watch_quality(res, pilot)
         engaged, self._was_auto = auto and not self._was_auto, auto
+        if engaged:
+            # [T3] engaging the autopilot hands the head over to the tracking: a camera preset pressed just before
+            # ("line" view, the usual way to start) paused every head request for PAUSE_S - the first 3-4 s of
+            # driving, the first corner of a zigzag and the first bend of an S included (end-to-end simulator). The
+            # tracking's requests now pass; the gaze's own aim still waits for the pause to end.
+            self.requests_ok = True
+        elif not auto:
+            self.requests_ok = False
         usable = auto and cfg["vision_mode"] != "simple"
         go_to_view = False
         if engaged and usable and auto_view_ready(cfg):
@@ -298,7 +316,8 @@ class GazeController:
         if looking:
             self.state = "checking"                     # obstacle check: the head belongs to core for now
             return None
-        if now < self.paused_until and not (req is not None and req["priority"] >= REQUEST_OVERRIDE):
+        if now < self.paused_until and not (req is not None and (req["priority"] >= REQUEST_OVERRIDE
+                                                                 or self.requests_ok)):
             self.state = "paused"
             self.close = max(0.0, self.close - dt / CLOSE_OUT_S)
             self.speed_factor, self.active = 1.0, False

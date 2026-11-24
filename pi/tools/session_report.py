@@ -8,7 +8,8 @@
 For each run it writes report.html next to the run's files: plots of speed, steering, line offset, detection
 quality (confidence, clutter, glare) and the autopilot state against time, the events, the settings that differ
 from the defaults, and pictures of the key moments (start, each time the line was lost, obstacles, marks, end)
-taken from the overlay video. With several runs, index.html compares them side by side (model, safety, speed, offset).
+taken from the overlay video. With several runs, index.html compares them side by side (model, safety, speed, offset),
+and groups them by the test preset they started with (Test presets card, car/presets.py; round 5).
 
 Runs recorded with the richer format (detector.jsonl, system.jsonl, round 4) also get: what the detector saw
 against time (candidates and their scores, the margin between the chosen line and the next one, alternatives,
@@ -582,6 +583,7 @@ def session_html(s, use_svg=False):
         ("How it ended", f'<span class="{"end-ok" if end in GOOD_ENDS else "end-bad"}">{html.escape(str(sm.get("end_text") or end))}</span>'),
         ("Duration", _fmt(s.duration(), " s")),
         ("Model", html.escape(str(meta.get("model", "?")))),
+        ("Preset", html.escape(preset_label(meta))),          # [U] test presets
         ("Safety", html.escape(str(_or(meta.get("safety"), "--")))),
         ("Cruise setting", _fmt(meta.get("auto_speed"), " %", 0)),
         ("Mean speed", _fmt(sm.get("mean_speed_pct"), " %")),
@@ -644,6 +646,7 @@ def session_html(s, use_svg=False):
 {health_panels(s)}
 <h2>Events</h2>
 <table><tr><th>Time</th><th>Kind</th><th>What happened</th></tr>{ev_rows}</table>
+{preset_html(meta)}
 <h2>Settings that differ from the defaults</h2>
 {diff_html}
 <h2>Camera calibration and software</h2>
@@ -653,6 +656,101 @@ def session_html(s, use_svg=False):
 </main></body></html>"""
 
 
+# -- test presets [U] (car/presets.py): runs tagged with the presets they started with -------------------------------
+NO_PRESET = "my settings (no preset)"
+END_SHORT = {"end_of_line": "end of line", "user": "stopped by you", "line_lost": "line lost", "estop": "e-stop",
+             "link_lost": "link lost", "unfinished": "unfinished", "other": "switched off"}
+
+
+def preset_label(meta):
+    p = meta.get("preset")
+    return str(p.get("name") or p.get("id")) if isinstance(p, dict) and (p.get("name") or p.get("id")) else NO_PRESET
+
+
+def preset_html(meta):
+    """What the run's presets changed, against the team's own settings ("mine -> preset")."""
+    p = meta.get("preset")
+    if not isinstance(p, dict):
+        return ""
+    rows = []
+    for item in p.get("presets") or [p]:
+        for k, ab in (item.get("changed") or {}).items():
+            a, b = (ab + [None, None])[:2] if isinstance(ab, list) else (None, ab)
+            rows.append(f"<tr><td>{html.escape(str(item.get('name', '')))}</td><td><code>{html.escape(k)}</code></td>"
+                        f"<td>{html.escape(str(a))}</td><td>{html.escape(str(b))}</td></tr>")
+    plan = p.get("test_plan")
+    note = (f'<p class="note">Test plan {html.escape(str(plan.get("plan")))}, run {plan.get("step")} of '
+            f'{plan.get("of")}.</p>' if isinstance(plan, dict) else "")
+    table = ("<table><tr><th>Preset</th><th>Setting</th><th>Your value</th><th>In this run</th></tr>" + "".join(rows)
+             + "</table>") if rows else '<p class="note">The preset changed nothing (your settings already had its values).</p>'
+    return f"<h2>Test preset: {html.escape(preset_label(meta))}</h2>{note}{table}"
+
+
+def _mean(vals):
+    vals = [v for v in vals if isinstance(v, (int, float))]
+    return sum(vals) / len(vals) if vals else None
+
+
+def preset_groups(sessions):
+    """One row per preset (in the order first seen): how its runs went, to compare presets at a glance."""
+    groups = {}
+    for s in sessions:
+        groups.setdefault(preset_label(s.meta), []).append(s)
+    rows = []
+    for label, runs in groups.items():
+        sm = [r.summary for r in runs]
+        dur = sum(r.duration() for r in runs)
+        states = {}
+        for x in sm:
+            for k, v in (x.get("time_by_state_s") or {}).items():
+                states[k] = states.get(k, 0.0) + (v or 0.0)
+        follow = states.get("follow", 0.0)
+        search = sum(states.get(k, 0.0) for k in ("search", "memory", "look", "lost"))
+        no_line = sum(x.get("time_without_line_s") or 0.0 for x in sm)
+        ends = {}
+        for x in sm:
+            e = x.get("end_reason", "unfinished")
+            ends[e] = ends.get(e, 0) + 1
+        offs = [x.get("max_abs_offset_cm") for x in sm if isinstance(x.get("max_abs_offset_cm"), (int, float))]
+        rows.append({"preset": label, "runs": len(runs), "duration_s": dur,
+                     "mean_speed_pct": _mean([x.get("mean_speed_pct") for x in sm]),
+                     "max_offset_cm": max(offs) if offs else None,
+                     "mean_offset_cm": _mean([x.get("mean_abs_offset_cm") for x in sm]),
+                     "follow_s": follow, "search_s": search, "no_line_s": no_line,
+                     "steer_reversals": _mean([x.get("steer_reversals") for x in sm]),
+                     "ends": ends, "good_ends": sum(n for e, n in ends.items() if e in GOOD_ENDS)})
+    return rows
+
+
+def _pct(part, whole):
+    return f" ({100.0 * part / whole:.0f} %)" if whole and whole > 0 else ""
+
+
+def preset_table(sessions):
+    rows = preset_groups(sessions)
+    if len(rows) < 2 and all(r["preset"] == NO_PRESET for r in rows):
+        return ""
+    out = []
+    for r in rows:
+        ends = ", ".join(f"{n} {END_SHORT.get(e, e)}" for e, n in sorted(r["ends"].items(), key=lambda kv: -kv[1]))
+        cls = "end-ok" if r["good_ends"] == r["runs"] else "end-bad" if r["good_ends"] == 0 else ""
+        d = r["duration_s"]
+        out.append(f'<tr><td><b>{html.escape(r["preset"])}</b></td><td class="num">{r["runs"]}</td>'
+                   f'<td class="{cls}">{html.escape(ends)}</td><td class="num">{_fmt(r["mean_speed_pct"], " %")}</td>'
+                   f'<td class="num">{_fmt(r["max_offset_cm"], " cm")}</td><td class="num">{_fmt(r["mean_offset_cm"], " cm")}</td>'
+                   f'<td class="num">{_fmt(r["follow_s"], " s")}{_pct(r["follow_s"], d)}</td>'
+                   f'<td class="num">{_fmt(r["search_s"], " s")}{_pct(r["search_s"], d)}</td>'
+                   f'<td class="num">{_fmt(r["no_line_s"], " s")}{_pct(r["no_line_s"], d)}</td>'
+                   f'<td class="num">{_fmt(r["steer_reversals"], "", 1)}</td></tr>')
+    return ("<h2>By test preset</h2><p class=\"note\">Runs grouped by the presets they started with (Test presets card). "
+            "Mean speed and offsets are averaged over the runs, the max offset is the worst run; times are summed "
+            "(share of the total driving time). Searching = searching, driving on memory, looking or lost; "
+            "no line = no detection at all.</p>"
+            "<table><tr><th>Preset</th><th>Runs</th><th>How they ended</th><th>Mean speed</th><th>Max offset</th>"
+            "<th>Mean offset</th><th>Following</th><th>Searching</th><th>No line</th><th>Steering reversals / run</th></tr>"
+            + "".join(out) + "</table><h2>Every run</h2>")
+
+
 def index_html(sessions, base):
     rows = []
     for s in sessions:
@@ -660,6 +758,7 @@ def index_html(sessions, base):
         end = sm.get("end_reason", "unfinished")
         link = os.path.relpath(os.path.join(s.folder, "report.html"), base).replace(os.sep, "/")
         rows.append(f'<tr><td><a href="{html.escape(link)}">{html.escape(str(meta.get("start", s.name)))}</a></td>'
+                    f'<td>{html.escape(preset_label(meta))}</td>'
                     f'<td>{html.escape(str(meta.get("model", "?")))}</td><td class="num">{html.escape(str(_or(meta.get("safety"), "--")))}</td>'
                     f'<td class="num">{_fmt(s.duration(), " s")}</td>'
                     f'<td class="{"end-ok" if end in GOOD_ENDS else "end-bad"}">{html.escape(str(sm.get("end_text") or end))}</td>'
@@ -668,8 +767,9 @@ def index_html(sessions, base):
                     f'<td class="num">{_fmt(sm.get("steer_reversals"), "", 0)}</td><td class="num">{_fmt(sm.get("distance_m_est"), " m", 2)}</td></tr>')
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Autopilot runs</title><style>{CSS}</style></head><body><main>
-<h1>Autopilot runs</h1><p class="sub">{len(sessions)} runs. Compare the models and safety settings; open a run for its plots and pictures.</p>
-<table><tr><th>Run</th><th>Model</th><th>Safety</th><th>Duration</th><th>Ended</th><th>Mean speed</th><th>Max offset</th>
+<h1>Autopilot runs</h1><p class="sub">{len(sessions)} runs. Compare the presets, models and safety settings; open a run for its plots and pictures.</p>
+{preset_table(sessions)}
+<table><tr><th>Run</th><th>Preset</th><th>Model</th><th>Safety</th><th>Duration</th><th>Ended</th><th>Mean speed</th><th>Max offset</th>
 <th>Mean offset</th><th>Searching</th><th>Steering reversals</th><th>Distance</th></tr>{"".join(rows)}</table>
 </main></body></html>"""
 

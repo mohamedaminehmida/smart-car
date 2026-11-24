@@ -29,6 +29,8 @@ by at most REFINE_STEP per update and REFINE_TOTAL in total since the last calib
 """
 import math
 import threading
+
+import numpy as np
 from collections import deque
 
 from .camera_pose import camera_at
@@ -86,6 +88,34 @@ def horizon_error_deg(res):
         return None
     d = a * u + b * v + c
     return math.degrees(math.atan2(d, cam.fy)) if math.isfinite(d) else None
+
+
+def band_on_tape(band, res, min_points=3):
+    """[E] Is the straight band measure_band() found the tape the detector chose in this frame? measure_band takes
+    the biggest straight bright blob of the WHOLE picture: on a glossy floor that can be the reflection of a window
+    (simulator, round 5: a perfectly calibrated car read the 3 cm tape as 5.0 cm and said "calibration looks wrong",
+    which also switches off the width check against reflections). The band's centre line must run along the
+    detected tape (res.points_px, full-frame pixels) within one band width - or along the band the width check
+    rejected (alternative "wrong width": exactly the case this self-check is for, a knocked camera)."""
+    pts = list(getattr(res, "points_px", None) or []) if getattr(res, "found", False) else []
+    if not pts:
+        cam = (getattr(res, "debug", None) or {}).get("cam")
+        for alt in getattr(res, "alternatives", None) or []:
+            if cam is not None and alt.get("why") == "wrong width" and alt.get("path_m"):
+                try:
+                    P = np.array(alt["path_m"], float)
+                    uv = cam.for_size(*band.size).ground_to_pixel(P[:, 0], P[:, 1])
+                    pts = [(float(u), float(v)) for u, v in uv if np.isfinite(u) and np.isfinite(v)]
+                except (TypeError, ValueError, IndexError):
+                    pts = []
+                break
+    if not pts:
+        return False
+    d = []
+    for u, v in pts:
+        if band.v0 <= v <= band.v1:
+            d.append(abs(band.centre(v) - u) / max(band.width_px(v), 6.0))
+    return len(d) >= min_points and sorted(d)[len(d) // 2] <= 1.0
 
 
 def evidence_width_m(res):
@@ -153,17 +183,24 @@ class CalibWatch:
             # measurement is used instead: [P]'s mask width reads about 12 % narrow (4.4 cm for the 5 cm tape on a
             # perfect simulated picture, 4.35 cm on the real straight tape), and the two must not be mixed.
             width, source = evidence_width_m(res), "evidence"
-        elif still and self._n % EVERY == 0:
+        elif still and self._n % EVERY == 0 and float(getattr(res, "blur", 0.0) or 0.0) <= 0.3:
+            # ([E] not on a blurred frame: at guide speed, 0.35 m/s, motion blur widened the tape in the bends and
+            # the simulated car said "calibration looks wrong" with an exact calibration)
             band = measure_band(frame)
             if band is None or band.n < MIN_ROWS or band.rms > MAX_RMS_PX or band.frac < 0.6 \
-                    or abs(band.left[1]) > 1.2 or abs(band.right[1]) > 1.2:
+                    or abs(band.left[1]) > 1.2 or abs(band.right[1]) > 1.2 or not band_on_tape(band, res):
                 band = None
             cam = res.debug.get("cam") if getattr(res, "debug", None) else None
             if band is not None and cam is not None:
                 # the near two thirds of the band (best resolution). A tape seen ABOVE the model's horizon is the
                 # clearest sign of a wrong geometry: counted as "far too wide".
                 width = band_width_m(cam.for_size(*band.size), band, near=0.65)
-                if width is None or width > 8.0 * tape:
+                ev_w = (getattr(res, "evidence", None) or {}).get("width_m")
+                if width is not None and isinstance(ev_w, (int, float)) and ev_w > 0 and width > 1.6 * ev_w:
+                    # [E] the band is much wider than the tape the detector measured in this very frame (same
+                    # geometry, so a wrong calibration scales both alike): the tape merged with a reflection
+                    width, band = None, None
+                elif width is None or width > 8.0 * tape:
                     width = 8.0 * tape
         if width is None or width < 0.2 * tape:
             return self._judge(t) if herr is not None else None

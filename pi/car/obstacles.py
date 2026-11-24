@@ -110,6 +110,8 @@ class ObstacleDetector:
         self.colour = colour
         self._size = None
         self.hist = {}            # rough tracking: base position -> distances (for the closing speed)
+        self._upright_seen = None  # [P3] (distance m, time) of the last obstacle known to stand upright
+        self._now = None
 
     def _mask(self, img, hsv):
         c = self.cfg
@@ -122,8 +124,10 @@ class ObstacleDetector:
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k, iterations=2)
         return cv2.morphologyEx(m, cv2.MORPH_OPEN, k)
 
-    def detect(self, frame) -> List[Obstacle]:
+    def detect(self, frame, now=None) -> List[Obstacle]:
+        """now: the frame's time (s), for the memory of upright obstacles (see _measure); None = no memory."""
         c = self.cfg
+        self._now = now
         H0, W0 = frame.shape[:2]
         s = PROC_W / W0
         img = cv2.resize(frame, (PROC_W, max(8, int(round(H0 * s)))), interpolation=cv2.INTER_AREA)
@@ -134,24 +138,31 @@ class ObstacleDetector:
         hsv = cv2.cvtColor(cv2.GaussianBlur(img, (3, 3), 0), cv2.COLOR_BGR2HSV)
         mask = self._mask(img, hsv)
         V = hsv[..., 2].astype(np.float32)
-        g = np.hypot(cv2.Sobel(V, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(V, cv2.CV_32F, 0, 1, ksize=3)) / 8
+        g = cv2.magnitude(cv2.Sobel(V, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(V, cv2.CV_32F, 0, 1, ksize=3)) / 8
         g_peak = cv2.dilate(g, np.ones((3, 3), np.uint8))
         n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
         out = []
         for j in range(1, n):
             if stats[j, cv2.CC_STAT_AREA] < c.min_area_frac * W * H:
                 continue
-            blob = (labels == j).astype(np.uint8) * 255
-            border = cv2.morphologyEx(blob, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
-            border[:2], border[-2:], border[:, :2], border[:, -2:] = False, False, False, False
-            ring = (cv2.dilate(blob, np.ones((9, 9), np.uint8)) > 0) & (blob == 0)
+            # ([P3] the tests below on the blob's bounding box + 6 px, not on the whole picture: the same numbers)
+            bx, by, bww, bhh = (int(v) for v in stats[j, :4])
+            x0, y0, x1, y1 = max(bx - 6, 0), max(by - 6, 0), min(bx + bww + 6, W), min(by + bhh + 6, H)
+            win = (labels[y0:y1, x0:x1] == j).astype(np.uint8) * 255
+            border = cv2.morphologyEx(win, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
+            border[:max(2 - y0, 0)], border[max(H - 2 - y0, 0):] = False, False
+            border[:, :max(2 - x0, 0)], border[:, max(W - 2 - x0, 0):] = False, False
+            ring = (cv2.dilate(win, np.ones((9, 9), np.uint8)) > 0) & (win == 0)
             if border.sum() < 8 or not ring.any():
                 continue
-            contrast = abs(float(np.median(V[blob > 0])) - float(np.median(V[ring]))) + 10
-            if float(np.percentile(g_peak[border], 50)) / contrast < c.min_sharpness:
+            Vw = V[y0:y1, x0:x1]
+            contrast = abs(float(np.median(Vw[win > 0])) - float(np.median(Vw[ring]))) + 10
+            if float(np.percentile(g_peak[y0:y1, x0:x1][border], 50)) / contrast < c.min_sharpness:
                 continue
             kind = "cardboard_box" if self.colour is None else "learned_obstacle"
-            cnts, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cnts, _ = cv2.findContours(win, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            blob = np.zeros((H, W), np.uint8)
+            blob[y0:y1, x0:x1] = win
             (_, _), (rw, rh), _ = cv2.minAreaRect(max(cnts, key=cv2.contourArea))
             if stats[j, cv2.CC_STAT_AREA] / max(rw * rh, 1) < 0.7:
                 kind = "object"                      # not box-shaped (shoe, bag...): still an obstacle
@@ -165,6 +176,36 @@ class ObstacleDetector:
             o.box_px = (int(x / s), int(y / s), int(bw / s), int(bh / s))
             out.append(o)
         return sorted(out, key=lambda o: o.distance_m)
+
+    UPRIGHT_MEMORY_S = 3.0    # [P3] an upright obstacle seen this recently, ...
+    UPRIGHT_MEMORY_M = 0.2    # ... within this distance, explains a blob whose sides and top are cut
+    UPRIGHT_ROWS = 8          # [P3] rows of each side needed to tell an upright face from a flat patch ...
+    UPRIGHT_RMS_PX = 1.2      # ... whose sides must lie this close to lines through the vertical vanishing point
+
+    def _upright_sides(self, sub, x, y):
+        """[P3] Are the left and right sides of this blob (sub: its bounding box) vertical lines in the world? In the
+        picture a vertical line passes through the vertical vanishing point (the image of the direction "down"); the
+        sides of a flat patch only do so if they happen to point at the car's foot. Both sides must, over at least
+        UPRIGHT_ROWS rows (the cut top row and the base rows left out), within UPRIGHT_RMS_PX. None = cannot tell
+        (a side cut by the picture's edge)."""
+        cam = self.cam
+        d = cam.R() @ np.array([0.0, -1.0, 0.0])           # "down" in camera axes
+        if d[2] <= 1e-6:
+            return False                                    # camera not looking down: no vanishing point below
+        vp = (cam.fx * d[0] / d[2] + cam.cx, cam.fy * d[1] / d[2] + cam.cy)
+        rows = np.nonzero(sub.any(1))[0]
+        rows = rows[(rows + y > 1) & (rows < rows.max() - 1)]
+        if rows.size < self.UPRIGHT_ROWS:
+            return False
+        band = sub[rows]
+        left = np.argmax(band, axis=1).astype(float) + x
+        right = (sub.shape[1] - 1 - np.argmax(band[:, ::-1], axis=1)).astype(float) + x
+        W = self._size[0]
+        if left.min() <= 1 or right.max() >= W - 2:
+            return None                                     # a side cut by the picture's edge is not a side
+        v = rows.astype(float) + y
+        return bool(_side_residual(left, v, vp) <= self.UPRIGHT_RMS_PX
+                    and _side_residual(right, v, vp) <= self.UPRIGHT_RMS_PX)
 
     def _measure(self, blob, kind):
         c, cam = self.cfg, self.cam
@@ -209,11 +250,44 @@ class ObstacleDetector:
             rl, rr = cam.ray(float(x), float(bottom[i])), cam.ray(float(x + bw - 1), float(bottom[i]))
             x_left, x_right = float(rl[0] / rl[2] * dist), float(rr[0] / rr[2] * dist)
         height = float(cam.height_at(float(cols[i]), float(top[i]), dist))
+        cut = top.min() <= 1
         if height < c.min_height_m:
-            return None                                 # flat: a stain, a sticker, tape
-        if top.min() <= 1:
+            # flat: a stain, a sticker, tape - unless the top of the picture cuts it ([P3], round 5b): then only its
+            # lower part is seen and the height is a LOWER bound (the steep Auto view sees ~45 cm of floor: a box
+            # 35 cm ahead shows 3-4 cm of its front, and was ignored until the car touched it). Then the shape
+            # decides: the two sides of an upright face are vertical lines, which all point at the vertical
+            # vanishing point (the picture of the point under the camera); the sides of a flat patch follow its
+            # outline on the floor.
+            upright = self._upright_sides(sub, x, y) if cut else False
+            if upright is None:
+                # its sides are cut by the picture too (the box fills the width: the car is close): it is the
+                # upright obstacle seen a moment ago if one stood at about this distance
+                last, now = self._upright_seen, self._now
+                upright = bool(last is not None and now is not None and 0.0 <= now - last[1] < self.UPRIGHT_MEMORY_S
+                               and abs(last[0] - dist) < self.UPRIGHT_MEMORY_M)
+                if upright:
+                    flags.append("remembered")
+            if not upright:
+                return None
+            flags.append("height_lower_bound")
+        if self._now is not None and "base_hidden" not in flags:
+            # (a remembered one too: the blob is still there; not one whose base is below the picture: its distance
+            # is that of the picture's bottom edge, not of the obstacle)
+            self._upright_seen = (dist, self._now)
+        if cut:
             flags.append("top_cut")
         return Obstacle(kind, dist, (x_left + x_right) / 2, x_right - x_left, height, (x, y, bw, bh), flags)
+
+
+def _side_residual(us, vs, vp):
+    """RMS distance (px) of edge points (us, vs) from the line through their lowest point and the point vp."""
+    k = int(np.argmax(vs))
+    d = np.array([vp[0] - us[k], vp[1] - vs[k]], float)
+    n = float(np.hypot(*d))
+    if not np.isfinite(n) or n < 1e-6:
+        return math.inf
+    d /= n
+    return float(np.sqrt(np.mean(((us - us[k]) * d[1] - (vs - vs[k]) * d[0]) ** 2)))
 
 
 def _cut_reflection(blob, V, step_min=12.0, dark_ratio=0.85):

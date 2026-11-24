@@ -43,6 +43,8 @@ MIN_FIRST_LOCK = 0.18     # m of line needed to start a map (same as PathFollowe
 MIN_RELOCK = 0.25         # m of line needed to replace a map that disagrees
 MIN_STUB = 0.05           # m: a shorter piece is accepted only where the map already goes (corners)
 C_NEW_MAX = 0.6           # confidence of a single, perfect observation
+SPREAD_OK_DEG = 1.5       # [T2] head pose known to better than this when the frame was taken: a full witness
+SPREAD_SKIP_DEG = 6.0     # [T2] ... worse than this: the frame is not fused into the map
 
 
 def clamp(v, lo, hi):
@@ -57,7 +59,12 @@ def resample(pts, step=STEP):
     s = np.r_[0.0, np.cumsum(np.hypot(*np.diff(pts, axis=0).T))]
     if s[-1] < 1e-6:
         return pts[:1]
-    t = np.r_[np.arange(0.0, s[-1], step), s[-1]]
+    t = np.arange(0.0, s[-1], step)
+    # [T3] no near-zero last segment: arange(0, 0.10, 0.02) may end at 0.0999..., and the end point then appeared
+    # twice. The map's merge took the line's end direction from its last two points (a zero vector): every
+    # remembered node beyond a short detection was dropped - with the head turning into a 90 deg corner (0.15 s
+    # servo lag) the corner vanished from the memory 22 cm before it and the turn was planned blind.
+    t = np.r_[t[t < s[-1] - 0.2 * step], s[-1]]
     return np.stack([np.interp(t, s, pts[:, 0]), np.interp(t, s, pts[:, 1])], 1)
 
 
@@ -77,6 +84,22 @@ def tangents(P):
     norm = np.hypot(d[:, 0], d[:, 1])
     norm[norm < 1e-9] = 1.0
     return d / norm[:, None]
+
+
+def _end_dirs(P, min_m=0.01):
+    """[T3] Unit directions at the start and at the end of a polyline, from points at least `min_m` apart (a
+    repeated point gives no direction). Straight ahead (+Z) when the polyline is too short."""
+    P = np.asarray(P, np.float64).reshape(-1, 2)
+    out = []
+    for Q in (P, P[::-1]):
+        d = np.hypot(*(Q - Q[0]).T) if len(Q) else np.zeros(0)
+        k = np.nonzero(d >= min_m)[0]
+        if not k.size:
+            out.append(np.array([0.0, 1.0]))
+            continue
+        v = Q[k[0]] - Q[0]
+        out.append(v / np.hypot(*v))
+    return out[0], -out[1]
 
 
 def to_world(P, pose):
@@ -178,6 +201,13 @@ class Odometry:
         if m is None or (m[2] is not None and now is not None and now - m[2] > 0.4):
             return v_cmd * self.scale
         v_meas, moving, _ = m
+        if v_cmd > 0.05 and self.v_now >= 0.03 and v_meas < 0.5 * v_cmd * self.scale:
+            # [T2] (round 5b, end-to-end simulator) a ROLLING car does not stop by itself while its wheels are
+            # powered: static friction only holds a car at rest. On the glossy floor the camera's estimate matched
+            # the still window reflections and said "0.005 m/s, standing still" for seconds while the car drove
+            # at 0.15 m/s; the map then believed the car stood still, every remembered point and every corner plan
+            # slid along with the car (a 120 deg corner was "40 % further" than it was). The commands win then.
+            return v_cmd * self.scale
         if moving is False and v_meas < 0.03:
             return 0.0                  # the wheels are commanded but the car does not move (static friction)
         if v_cmd < -1e-6:               # [T] reversing (lost-line recovery): the camera measures a speed, not a sign
@@ -234,6 +264,9 @@ class LineMap:
         # has been locked, a detection that disagrees with the map is never taken over by a simple count of
         # rejected frames; it becomes a hypothesis that must earn it with evidence (Tracking.adopt / graft).
         self.strict = False
+        # [T2] pose_spread(ts) -> degrees: how uncertain the head's yaw / pitch was when the frame was taken (the
+        # head moving while the servo + camera delay is only known to a few hundredths of a second); set by core
+        self.pose_spread = None
         self.reset()
 
     # ---------------------------------------------------------------------------------------------- state
@@ -257,8 +290,10 @@ class LineMap:
         self.tail_conf = 0.0             # confidence of remembered line beyond the end of the last detection
         self.tail_any = 0.0
         self._dist_ingest = 0.0          # odometry distance at the last accepted detection
-        self.stats = {"accepted": 0, "rejected": 0, "stubs": 0, "relocks": 0, "trimmed": 0}
+        self.stats = {"accepted": 0, "rejected": 0, "stubs": 0, "relocks": 0, "trimmed": 0,
+                      "head_moving": 0}
         self.locked_once = False         # [T] a line has been locked since the reset
+        self.relax_until = -1e9          # [T2] until then a long detection may replace the memory (see relax())
         self.judged = None               # [T] details of the last verdict: dict(verdict, dev, trim, Dw, length)
 
     @property
@@ -288,6 +323,17 @@ class LineMap:
         yaw = math.radians(float(getattr(res, "cam_yaw_deg", 0.0) or 0.0))
         self.cam = (z_near, z_far, hfov / 2.0, yaw)
 
+    def spread_deg(self, ts):
+        """[T2] Pose uncertainty (deg) of a frame taken at ts (0 when unknown)."""
+        f = self.pose_spread
+        if f is None or ts is None:
+            return 0.0
+        try:
+            v = float(f(ts))
+        except Exception:                # a bad history must never stop the driving
+            return 0.0
+        return v if math.isfinite(v) else 0.0
+
     def visible(self, P):
         """Which pilot-frame points (current frame) the camera can see now (approximately: a floor trapezoid)."""
         P = np.asarray(P, np.float64).reshape(-1, 2)
@@ -316,6 +362,14 @@ class LineMap:
         if not seen:
             self.status = "missing"
             return self.status
+        spread = self.spread_deg(res.ts)
+        if spread > SPREAD_SKIP_DEG and not self.empty():
+            # [T2] the head was turning fast when this frame was taken and the servo + camera delay is uncertain:
+            # its points could be off by z x spread (5 cm at 40 cm for 7 deg). Not fused (the line memory keeps
+            # the steadier frames); the next steady frame is a few tens of ms away.
+            self.status = "missing"
+            self.stats["head_moving"] += 1
+            return self.status
         cam_pts = line_points(res)
         length = float(arc(cam_pts)[-1]) if len(cam_pts) >= 2 else 0.0
         length = max(length, float(res.z_span[1] - res.z_span[0]))
@@ -334,6 +388,8 @@ class LineMap:
         c_new = C_NEW_MAX * clamp(float(res.conf), 0.2, 1.0) * (1.0 - 0.5 * np.clip((zc - 0.35) / 0.5, 0.0, 1.0))
         for a, b in (getattr(res, "gaps_m", None) or []):
             c_new = np.where((s_d >= a) & (s_d <= b), 0.5 * c_new, c_new)
+        if spread > SPREAD_OK_DEG:
+            c_new = c_new * (SPREAD_OK_DEG / spread)       # [T2] head moving: a less precise witness
 
         age = res.ts - self.t_seen if self.t_seen is not None else 99.0
         verdict, dev, trim = self._judge(Dw, length, stub, age, prof)
@@ -410,13 +466,22 @@ class LineMap:
                         trim -= 1
                     break
             return "accepted", dev, trim
-        if stub or self.strict:          # [T] strict: the hypothesis tracker decides when another line takes over
-            return "rejected", dev, None
+        if stub or (self.strict and self.now >= self.relax_until):
+            return "rejected", dev, None   # [T] strict: the hypothesis tracker decides when another line takes over
+        if self.strict:
+            # [T2] just after a manoeuvre driven on odometry (a sharp corner): the memory ahead was laid during the
+            # rotation and is the weak witness; two long, steady detections that agree with each other replace it
+            return ("relock" if self.rejects >= 1 and length >= MIN_FIRST_LOCK else "rejected"), dev, None
         if not self.recent(0.25):        # already driving from memory: the memory is the weaker evidence now
             ok = self.rejects >= 2 and length >= MIN_FIRST_LOCK
         else:
             ok = self.rejects >= prof.relock_rejects and length >= MIN_RELOCK
         return ("relock" if ok else "rejected"), dev, None
+
+    def relax(self, seconds=1.5):
+        """[T2] The memory ahead of the car is unreliable for a moment (it was laid while the car pivoted in a sharp
+        corner, on dead reckoning): long detections that disagree with it may replace it until then."""
+        self.relax_until = self.now + seconds
 
     def recent(self, within, now=None):
         now = self.now if now is None else now
@@ -431,8 +496,7 @@ class LineMap:
             self.T, self.N = np.full(len(Dw), t_obs), np.ones(len(Dw))
             return
         M, Cm = self.P, self.conf_now(now, prof.forget_s)
-        t0 = tangents(Dw[:2])[0] if len(Dw) >= 2 else np.array([0.0, 1.0])
-        t1 = tangents(Dw[-2:])[-1] if len(Dw) >= 2 else np.array([0.0, 1.0])
+        t0, t1 = _end_dirs(Dw)
         # map nodes behind the detection (the blind zone under the car): a prefix of the ordered map
         behind = ((M - Dw[0]) @ t0) < -0.002
         n_pre = int(np.argmin(behind)) if not behind.all() else len(M)
@@ -656,6 +720,28 @@ class LineMap:
         return round(c * fresh * (0.6 if self.rejects >= 2 else 1.0), 3)
 
     # ------------------------------------------------------------------------------------- end of the line
+    END_HEAD_YAW_DEG = 15.0    # [T2] an end seen with the head turned further than this is not believed
+    END_SIDE_MARGIN_M = 0.06   # [T2] ... nor one closer than this to the side edges of the picture
+
+    def _end_well_inside(self, x_end, z_end):
+        """[T2] (round 5b, end-to-end simulator) Is the end of a traced tape (camera frame) far enough from the
+        picture's sides to be the tape's real end? With the head turned into a bend the tape crosses the picture
+        and leaves it by its SIDE; the tracer then often stops a little before the edge (a crease, the vignetting)
+        and called that an end: false "end of the line" after corners and zigzags. A real end is believed when the
+        head looks roughly along the car (the line view) and the end lies inside the picture by at least two tape
+        widths."""
+        if self.cam is None:
+            return True
+        _, _, half, yaw = self.cam
+        if abs(math.degrees(yaw)) > self.END_HEAD_YAW_DEG:
+            return False
+        c, s = math.cos(yaw), math.sin(yaw)
+        xc, zc = x_end * c - z_end * s, x_end * s + z_end * c
+        if zc <= 0.02:
+            return False
+        w = zc * math.tan(half)
+        return abs(xc) <= w - min(self.END_SIDE_MARGIN_M, 0.35 * w)
+
     def _line_ends_here(self, res, pts, cfg, stub=False):
         """Same rule as PathFollower._line_ends_here: the tape stops inside the picture, close ahead, centred."""
         end_in_view = getattr(res, "end_in_view", None)
@@ -665,6 +751,8 @@ class LineMap:
             if not end_in_view or self.t_junction <= 1.0:
                 return False
             x_end, z_end = (float(v) for v in pts[-1])
+            if not self._end_well_inside(x_end, z_end):
+                return False
             return z_end < float(cfg["end_of_line_cm"]) / 100.0 and abs(x_end) < 0.15
         z_end = res.z_span[1]
         x_end = float(np.polyval(res.coef, z_end))

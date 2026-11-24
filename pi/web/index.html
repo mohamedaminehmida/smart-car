@@ -62,6 +62,8 @@
         <button class="learn" id="btnCalibCam" title="Smart camera calibration: the car measures its own camera and head from a straight tape (about 30 s)">Calibrate camera</button>
         <!-- === [G] recalibrate after the camera was taken off and put back === -->
         <button class="learn" id="btnRecal" title="The camera was taken off and put back (it is held by a pin): re-measure only how it sits on its bracket, in about 10 s">Recalibrate</button>
+        <!-- === [C] self-test === -->
+        <button class="learn" id="btnSelfTest" title="Check my setup: camera mode and field of view, light, blur, glare, the tape and its width, the calibration, the servo directions (and the motors, wheels off the ground)">Check my setup</button>
         <button class="learn" id="btnLearn" title="Put the tape under the centre of the view, then press">Learn tape</button>
         <button class="learn toggle" id="btnRec" aria-pressed="false" title="Record the raw camera to pi/recordings/ (training data for the tape detector: tools/tape_label.py)">&#9679; Rec</button>
         <button class="icon" id="btnFull" title="Fullscreen (F)">&#x26F6;</button>
@@ -142,6 +144,16 @@
         <span class="auto-txt"><b>AUTOPILOT</b><small id="autoSub">Follow the white line</small></span>
         <kbd>P</kbd>
       </button>
+      <!-- === [M] manoeuvres: join a line, obstacle on the line (car/maneuvers.py, web/maneuvers.js) === -->
+      <div class="man-ctrl" id="manCtrl">
+        <button class="wide-btn" id="btnJoin" title="The car is not on the tape: it looks around (head, then the car turns), drives to the tape it finds and merges onto it. Then the autopilot follows it.">Join a line <kbd>J</kbd></button>
+        <div class="man-row"><span>Obstacle on the line</span>
+          <div class="chips" id="manObst">
+            <button data-v="wait" title="Stop in front of it and wait until it goes (as before).">Wait</button>
+            <button data-v="bypass" title="Check it 3 times, look for an arrow on it (head up and down), pass on the arrow's side (right without an arrow), find the tape beyond it and merge back in one smooth curve.">Go around</button>
+          </div></div>
+        <div class="man-status" id="manStatus" hidden></div>
+      </div>
       <label class="slider"><span>Manual speed</span><output id="oManual">60%</output>
         <input type="range" id="sManual" min="10" max="100" step="1" data-key="manual_speed"></label>
       <label class="slider"><span>Autopilot speed</span><output id="oAuto">35%</output>
@@ -185,6 +197,12 @@
       <div class="padkeys" aria-hidden="true">
         <kbd>W</kbd><div><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></div>
       </div>
+    </div>
+
+    <!-- === [U] test presets card (ready buttons with setting variants, test plans; web/presets.js) === -->
+    <div class="card presets" id="presetCard">
+      <div class="card-head"><h2>Test presets</h2><span class="pr-tag" id="prTag">my settings</span></div>
+      <div id="presetRoot"><p class="hint">Loading the presets&hellip;</p></div>
     </div>
 
     <div class="card cam">
@@ -294,6 +312,12 @@
       <section class="smart-panel" id="smartPanel">
         <p id="smartIntro"></p>
         <ol class="smart-todo" id="smartTodo"></ol>
+        <!-- === [C] live pre-check: can the car calibrate from what it sees now? === -->
+        <div class="cal-pre" id="calPre" data-verdict="none">
+          <div class="cal-pre-head"><i class="cal-light" aria-hidden="true"></i><b id="calPreVerdict">Pre-check: waiting for the camera</b></div>
+          <ul class="cal-pre-items" id="calPreItems"></ul>
+          <p class="cal-pre-todo" id="calPreTodo"></p>
+        </div>
         <div class="calib-grid">
           <label>Tape width (cm)<input id="smartTape" type="number" min="1" max="15" step="0.1"></label>
           <label>Lens height by ruler (cm, optional)<input id="smartH" type="number" min="3" max="40" step="0.1" placeholder="not needed"></label>
@@ -304,7 +328,20 @@
           <ul class="smart-checks" id="smartChecks"></ul>
           <table class="smart-values mono" id="smartValues"></table>
           <p class="hint" id="smartView"></p>
+          <!-- === [C] what happened, review before saving, manual numbers, log === -->
+          <ul class="cal-explain" id="calExplain"></ul>
+          <div class="cal-review" id="calReview" hidden>
+            <p>Compare in the live picture: <b class="ok">green</b> = the new calibration, <b class="bad">red</b> = before. The green
+            dashed lines must sit on the tape's edges and the rings must stay on the floor when you move the head.</p>
+            <div class="cal-review-btns"><button class="wide-btn primary" id="calAccept">Accept and save</button>
+            <button class="wide-btn danger" id="calReject">Reject (keep the old one)</button></div>
+          </div>
+          <details class="cal-more" id="calManual" hidden><summary>Numbers measured (for setting the camera by hand)</summary>
+            <table class="smart-values mono" id="calManualTable"></table><ul class="cal-explain" id="calManualHow"></ul></details>
+          <details class="cal-more"><summary>Everything the solver tried</summary><table class="smart-values mono" id="calAttempts"></table></details>
         </div>
+        <p class="hint cal-log"><a id="calLogDl" href="/api/calibration/last.zip" download>Download calibration log</a> &middot;
+          pictures, measurements and solver of the last run (send it to the team; <code>tools/calib_replay.py</code> replays it)</p>
       </section>
       <section class="cal-panel" data-step="height">
         <p>Put the head where you will drive with it (usually <b>Line view</b>: the floor about 15-70 cm ahead is in the picture),
@@ -402,6 +439,23 @@
   </div>
 </dialog>
 
+<!-- === [C] "Check my setup" (car/selftest.py, web/selftest.js) === -->
+<dialog id="selfTestDlg">
+  <div class="cal-head"><h2>Check my setup</h2><span class="cal-pose mono" id="stPhase"></span></div>
+  <p class="hint">About 5 seconds. The car looks at its camera and picture, measures the tape in front of it, checks the
+  calibration, and moves the head a little to see that the picture moves the way the calibration says. Put the car on a
+  straight piece of tape for the full test.</p>
+  <label class="chk"><input type="checkbox" id="stMotors"> <span>Also kick the motors for half a second (the car must be on a
+  box, <b>wheels off the ground</b>)</span></label>
+  <div class="cal-bar"><i id="stBar"></i></div>
+  <p class="st-verdict" id="stVerdict"></p>
+  <ul class="st-items" id="stItems"></ul>
+  <p class="hint"><a id="stLogDl" href="/api/calibration/last.zip?kind=selftest" download>Download the test's log</a>
+  &middot; the result is also saved with the next autopilot run.</p>
+  <div class="cal-review-btns"><button class="wide-btn primary" id="stRun">Run the test</button>
+  <button class="wide-btn" id="stClose">Close</button></div>
+</dialog>
+
 <dialog id="help">
   <h2>Controls</h2>
   <div class="help-grid">
@@ -416,6 +470,7 @@
         <dt><kbd>R</kbd></dt><dd>Re-arm after a stop</dd>
         <dt><kbd>N</kbd></dt><dd>Mark this moment in the recorded run</dd>
         <dt><kbd>P</kbd></dt><dd>Autopilot on / off</dd>
+        <dt><kbd>J</kbd></dt><dd>Join a line (look for the tape and drive onto it)</dd>
         <dt><kbd>&uarr;</kbd><kbd>&darr;</kbd><kbd>&larr;</kbd><kbd>&rarr;</kbd></dt><dd>Move the camera</dd>
         <dt><kbd>C</kbd> <kbd>L</kbd></dt><dd>Camera centre / line view</dd>
         <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Speed &minus; / + (current mode)</dd>
@@ -452,7 +507,10 @@
 <script src="app.js"></script>
 <!-- === extra scripts: [B] calib.js, [C1]/[C2] autopilot.js, [D] sessions.js === -->
 <script src="calib.js"></script>
+<script src="selftest.js"></script>
 <script src="sessions.js"></script>
 <script src="autopilot.js"></script>
+<script src="presets.js"></script>
+<script src="maneuvers.js"></script>
 </body>
 </html>

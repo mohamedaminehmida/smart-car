@@ -41,7 +41,8 @@ function render(list) {
     const [endText, endCls] = END[s.end_reason] || [s.end_reason || "?", ""];
     const li = document.createElement("li");
     li.className = "sess-item" + (s.active ? " active" : "");
-    const model = s.model ? `${s.model}${s.safety !== null && s.safety !== undefined ? " s" + s.safety : ""}` : "?";
+    const model = (s.model ? `${s.model}${s.safety !== null && s.safety !== undefined ? " s" + s.safety : ""}` : "?")
+      + (s.preset ? ` · ${s.preset}` : "");     // [U] test preset the run started with
     const facts = [];
     if (s.mean_speed_pct !== undefined && s.mean_speed_pct !== null) facts.push(`mean ${s.mean_speed_pct}%`);
     if (s.max_abs_offset_cm !== undefined && s.max_abs_offset_cm !== null) facts.push(`max off ${s.max_abs_offset_cm} cm`);

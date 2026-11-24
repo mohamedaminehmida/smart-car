@@ -1,0 +1,37 @@
+{
+  "group": "Speed",
+  "order": 30,
+  "about": "How fast the autopilot drives. Guide speeds are in m/s and need a correct 'Car speed at 100% power' (Tuning > Autopilot). Start slow; go faster only when the slower run is clean.",
+  "presets": [
+    {
+      "id": "speed_guide_025", "name": "Guide 0.25 m/s", "short": "g025",
+      "description": "Guide mode at a slow walk (0.25 m/s), gentle starts and stops. The safest first run for any new test.",
+      "params": {"drive_profile": "guide", "guide_speed_mps": 0.25, "speed_override_mps": 0.0, "auto_safety": 50}
+    },
+    {
+      "id": "speed_guide_030", "name": "Guide 0.30 m/s", "short": "g030",
+      "description": "Guide mode at 0.30 m/s: the reference speed for comparing autopilot models or tape settings.",
+      "params": {"drive_profile": "guide", "guide_speed_mps": 0.3, "speed_override_mps": 0.0, "auto_safety": 50}
+    },
+    {
+      "id": "speed_guide_035", "name": "Guide 0.35 m/s", "short": "g035",
+      "description": "Guide mode at the recommended walking pace (0.35 m/s). Watch whether the car keeps the line in the bends at this pace.",
+      "params": {"drive_profile": "guide", "guide_speed_mps": 0.35, "speed_override_mps": 0.0, "auto_safety": 50}
+    },
+    {
+      "id": "speed_normal_slow", "name": "Normal slow (30 %)", "short": "n30",
+      "description": "Normal mode, cruise 30 % power (about what the motors need from rest). Tests the bend speed plan without the guide limits.",
+      "params": {"drive_profile": "normal", "auto_speed": 30, "speed_override_mps": 0.0, "auto_safety": 50}
+    },
+    {
+      "id": "speed_normal_medium", "name": "Normal medium (42 %)", "short": "n42",
+      "description": "Normal mode, cruise 42 %. The first runs lost the line at 55-65 %: watch the blur and the first bend.",
+      "params": {"drive_profile": "normal", "auto_speed": 42, "speed_override_mps": 0.0, "auto_safety": 50}
+    },
+    {
+      "id": "speed_race", "name": "Race", "short": "race",
+      "description": "Race mode, safety 60 (~68 % power at the default 0.5 m/s calibration); bends and braking distance still slow it. Only after the slow presets work, nobody near the track; add Tape: short exposure.",
+      "params": {"drive_profile": "race", "speed_override_mps": 0.0, "auto_safety": 60}
+    }
+  ]
+}

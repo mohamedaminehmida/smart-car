@@ -36,13 +36,17 @@ import numpy as np
 
 PATCH_W, PATCH_H = 64, 96     # patch size in pixels (FFT-friendly); taller along the direction of travel
 BAND_TOP = 0.5                # only the lower half of the image is used (fraction of the height)
+BAND_TOP_FLOOR = 0.25         # [P3] Param vodo_floor_patch: the lower 3/4. With the 70 cm view the lower half gave a
+                              # 6 x 9 cm patch; a 0.3 m/s car moves 3 cm between two frames at 10 fps: too little
+                              # overlap, almost no answer (simulator, round 5b)
 MARGIN = 0.03                 # keep this fraction of the image size away from the borders (car body, vignetting)
 POSE_TOL_DEG = 0.5            # head moved more than this between two frames: skip (the floor seems to move)
 MAX_GAP_S = 0.25              # frames further apart than this are not compared (dropped frames, pause)
 MIN_TEXTURE = 0.6             # grey levels of high-passed texture needed (std); below = featureless floor
 MIN_ISOTROPY = 0.02           # weakest / strongest gradient direction; below = 1-D texture (aperture problem)
 MIN_RESPONSE = 0.3            # phase-correlation peak needed: pure noise reaches ~0.2, a good match 0.45-1.0
-STILL_RESPONSE = 0.55         # ... and to say "standing still" (a still floor matches itself at ~0.9)
+STILL_RESPONSE = 0.65         # ... and to say "standing still" (a still floor matches itself at ~0.9; [E] was 0.55:
+                              # a MOVING floor under still reflections matches at zero shift with 0.45-0.6)
 MAX_SHIFT = 0.35              # a shift above this fraction of the patch is unreliable (patches barely overlap)
 KEY_SHIFT_PX = 8.0            # compare with an older frame until the floor has moved this far (patch pixels) ...
 KEY_MAX_S = 0.2               # ... or for at most this long
@@ -51,6 +55,36 @@ GLARE_LEVEL, GLARE_MAX = 245, 0.25   # more than 25 % of burnt-out pixels in the
 MOVING_ON, MOVING_OFF = 0.03, 0.015  # m/s, with hysteresis: above = moving, below = standing still
 HOLD_S = 0.3                  # the last good estimate stays valid this long when frames are rejected
 SMOOTH_N = 3                  # median of the last N good estimates
+MASK_BRIGHT = True            # [P3] vodo_floor_patch: measure the floor only, fade out the tape and the reflections
+BRIGHT_MIN = 15.0            # ... brighter than the patch's floor level by at least this (grey levels)
+MIN_FLOOR_SHARE = 0.25       # ... and at least this share of the patch must be floor
+# [E] a still overlay (floor reflections) on a moving floor: see _update. Zero-shift matches weaker than
+# STILL_OVERLAY_MAX are checked for a second peak at least OVERLAY_PEAK high and OVERLAY_RATIO x the first.
+STILL_OVERLAY_MAX, OVERLAY_PEAK, OVERLAY_RATIO = 0.9, 0.3, 0.5
+
+
+def _second_peak(a, b, window, exclude_px=2):
+    """(dx, dy, response) of the best phase-correlation peak AWAY from zero shift (sub-pixel: 3x3 centroid), with
+    the same sign convention as cv2.phaseCorrelate(a, b), or None. response = sum of the 3x3 cells (~ the
+    response cv2 gives for a clean match)."""
+    A, B = np.fft.fft2(a * window), np.fft.fft2(b * window)
+    R = np.conj(A) * B
+    R /= np.maximum(np.abs(R), 1e-9)
+    r = np.fft.fftshift(np.real(np.fft.ifft2(R)))
+    h, w = r.shape
+    cy, cx = h // 2, w // 2
+    m = r.copy()
+    m[cy - exclude_px:cy + exclude_px + 1, cx - exclude_px:cx + exclude_px + 1] = -1.0
+    y, x = np.unravel_index(int(np.argmax(m)), m.shape)
+    if not (1 <= y < h - 1 and 1 <= x < w - 1):
+        return None
+    cell = np.maximum(r[y - 1:y + 2, x - 1:x + 2], 0.0)
+    s = float(cell.sum())
+    if s <= 1e-9:
+        return None
+    oy = float((cell.sum(1) * np.arange(-1, 2)).sum()) / s
+    ox = float((cell.sum(0) * np.arange(-1, 2)).sum()) / s
+    return x - cx + ox, y - cy + oy, float(r[y - 1:y + 2, x - 1:x + 2].sum())
 
 
 def frame_camera(perception, width, height, ts):
@@ -73,11 +107,11 @@ def frame_camera(perception, width, height, ts):
 class _PatchGeometry:
     """Where the floor patch is, for one camera model: the metric rectangle, its homography and the image rows."""
 
-    def __init__(self, cam):
+    def __init__(self, cam, band_top=BAND_TOP):
         w, h = cam.width, cam.height
         mx, my = MARGIN * w, MARGIN * h
         u_mid = w / 2.0
-        near_v, top_v = h - 1 - my, BAND_TOP * h
+        near_v, top_v = h - 1 - my, band_top * h
         Xn, Zn = (float(a) for a in cam.pixel_to_ground(u_mid, near_v))
         Xt, Zt = (float(a) for a in cam.pixel_to_ground(u_mid, (near_v + top_v) / 2.0))
         self.ok = all(math.isfinite(a) for a in (Xn, Zn, Xt, Zt)) and Zn > 0
@@ -207,11 +241,19 @@ class VisualOdometry:
         return None
 
     def _geometry(self, cam):
-        key = (cam.width, cam.height, round(cam.hfov_deg, 2), round(cam.height_m, 4),
+        floor = self._floor_patch()
+        key = (floor, cam.width, cam.height, round(cam.hfov_deg, 2), round(cam.height_m, 4),
                round(cam.pitch_deg, 1), round(cam.yaw_deg, 1))
         if key != self._geom_key:
-            self._geom, self._geom_key = _PatchGeometry(cam), key
+            self._geom, self._geom_key = _PatchGeometry(cam, BAND_TOP_FLOOR if floor else BAND_TOP), key
         return self._geom, key
+
+    def _floor_patch(self):
+        """[P3] Param vodo_floor_patch (off by default until the driving is re-tuned with a working speed)."""
+        try:
+            return bool(self.cfg is not None and self.cfg["vodo_floor_patch"])
+        except KeyError:
+            return False
 
     def _patch(self, frame, g):
         band = frame[g.r0:g.r1]
@@ -225,6 +267,22 @@ class VisualOdometry:
         p = p.astype(np.float32)
         # high-pass: fine grain and sharp edges stay, lighting gradients and soft reflections go
         hp = cv2.GaussianBlur(p, (0, 0), 0.8) - cv2.GaussianBlur(p, (0, 0), 4.0)
+        if MASK_BRIGHT and self._floor_patch():
+            # [P3] round 5b: the tape and the reflections are bright, smooth bands with strong edges; the floor grain
+            # is weak. Their edges dominated the match: a curved tape slides along itself (it looks the same after
+            # the car moved along it) and a reflection stays put, so the match said "standing still" at 0.3 m/s
+            # (simulator: 2/3 of the answers ~0 m/s). Only the floor is measured: what is clearly brighter than the
+            # patch's floor level (median + 3 robust deviations, at least BRIGHT_MIN grey levels), widened by a few
+            # pixels, is faded out with a soft border (a hard one would itself be a pattern that does not move).
+            med = float(np.median(p))
+            mad = float(np.median(np.abs(p - med)))
+            bright = (p > med + max(BRIGHT_MIN, 3.0 * 1.4826 * mad)).astype(np.uint8)
+            if bright.any():
+                bright = cv2.dilate(bright, np.ones((7, 7), np.uint8)).astype(np.float32)
+                keep = 1.0 - cv2.GaussianBlur(bright, (0, 0), 2.0)
+                if float(keep.mean()) < MIN_FLOOR_SHARE:
+                    return hp * 0.0, 0.0, glare, 0.0       # (no floor left to measure: "too plain")
+                hp *= keep
         # Remove what is constant along the direction of travel (each column's mean): the edges of a tape that runs
         # along the car say nothing about the forward motion, and once multiplied by the correlation window they
         # even look like a pattern that does not move, which pulls the match towards "standing still".
@@ -277,6 +335,15 @@ class VisualOdometry:
             return self._reject("camera geometry changed")
         # copies: OpenCV's phaseCorrelate applies the window to its inputs IN PLACE (seen with OpenCV 5)
         (dx, dy), response = cv2.phaseCorrelate(key[0].copy(), patch.copy(), self.window)
+        if math.hypot(dx, dy) < 1.0 and response < STILL_OVERLAY_MAX:
+            # [E] Reflections of windows and lamps on a glossy floor stay put in the picture while the floor moves:
+            # their match is at zero shift and can win over the floor's own (simulator, round 5: the car rolling at
+            # 0.175 m/s was "standing still", so the start assist kicked it again and again and finally raised "car
+            # does not move"). A still floor matches itself at ~0.9-1.0 with no other peak (real recordings: second
+            # peak < 0.3); a moving floor under a still overlay leaves a second clear peak at the real shift.
+            moved = _second_peak(key[0], patch, self.window)
+            if moved is not None and moved[2] >= OVERLAY_PEAK and moved[2] >= OVERLAY_RATIO * response:
+                dx, dy, response = moved
         quality = float(min(max(response, 0.0), 1.0))
         if not (math.isfinite(dx) and math.isfinite(dy)) or response < MIN_RESPONSE:
             self._prev = cur

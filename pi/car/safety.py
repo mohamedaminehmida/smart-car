@@ -33,7 +33,7 @@ model, the speed plan and the UI see ONE set of effective values:
 
 | mode   | cruise speed                                   | dynamics                                                        |
 |--------|------------------------------------------------|-----------------------------------------------------------------|
-| guide  | `guide_speed_mps` (walking pace, 0.35 m/s)     | accel <= 0.30, planned braking <= 0.50, sideways <= 0.60 m/s2, jerk limit 1.5 m/s3 (smooth starts and stops), slower on memory |
+| guide  | `guide_speed_mps` (walking pace, 0.30 m/s)     | accel <= 0.30, planned braking <= 0.50, sideways <= 0.60 m/s2, jerk limit 1.5 m/s3 (smooth starts and stops), slower on memory |
 | normal | Autopilot cruise x the knob (the table above)  | the table above                                                 |
 | race   | 100 % power x (knob factor / 1.30): 100 % at 0, 77 % at 50, 35 % at 100 % safe | sideways x 2.0, planned braking x 1.8, accel x 2.2, stop-within-view braking x 1.6 |
 
@@ -153,7 +153,7 @@ def _apply_drive_profile(out, cfg, knob_factor):
     lo = float(cfg["min_drive"])
     v = None
     if mode == "guide":
-        v = float(_opt(cfg, "guide_speed_mps", 0.35))
+        v = float(_opt(cfg, "guide_speed_mps", 0.30))
         for k, top in GUIDE_LIMITS.items():
             out[k] = min(out[k], top)
         out["jerk"] = GUIDE_JERK

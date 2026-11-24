@@ -1,0 +1,41 @@
+{
+  "group": "Steering",
+  "order": 40,
+  "about": "How hard the autopilot steers and how it takes sharp corners. Watch weaving on the straights (steering reversals in the report) and the offset in bends.",
+  "presets": [
+    {
+      "id": "steer_default", "name": "Default", "short": "steer-def",
+      "description": "Reference: steering gains, look-ahead, smoothing, torque vectoring and corner handling as shipped.",
+      "params": {"pursuit_gain": 1.6, "curv_ff": 0.0, "look_min_cm": 20, "look_gain_s": 0.5, "look_max_cm": 60,
+                 "corner_tol_cm": 2.0, "steer_smooth": 0.55, "steer_slew": 8.0, "torque_vector": 1.0,
+                 "corner_mode": "auto", "corner_vector": 0.6}
+    },
+    {
+      "id": "steer_calm", "name": "Calmer", "short": "calm",
+      "description": "Lower gain (1.25), looks further ahead, smoother commands. Against weaving on straights; watch for corners being cut (offset in bends).",
+      "params": {"pursuit_gain": 1.25, "curv_ff": 0.0, "look_min_cm": 26, "look_gain_s": 0.7, "look_max_cm": 75,
+                 "steer_smooth": 0.4, "steer_slew": 6.0}
+    },
+    {
+      "id": "steer_sharp", "name": "Sharper", "short": "sharp",
+      "description": "Higher gain (2.0), short look-ahead, turns in early, rear wheels help the turn (vectoring 1.4). For tight bends; watch for weaving.",
+      "params": {"pursuit_gain": 2.0, "curv_ff": 0.3, "look_min_cm": 15, "look_gain_s": 0.35, "look_max_cm": 45,
+                 "corner_tol_cm": 1.0, "steer_smooth": 0.75, "steer_slew": 12.0, "torque_vector": 1.4}
+    },
+    {
+      "id": "steer_corner_pivot", "name": "Corners: stop and pivot", "short": "pivot",
+      "description": "At corners tighter than the car can turn: creep, then full lock with the inner rear wheel stopped (pivot). For 90-degree corners where the car overshoots.",
+      "params": {"corner_mode": "auto", "corner_vector": 1.0, "torque_vector": 1.2}
+    },
+    {
+      "id": "steer_corner_slow", "name": "Corners: creep only", "short": "creep",
+      "description": "Sharp corners: only slow down and look into the exit, no full-lock manoeuvre. Compare with 'stop and pivot' on the same corner.",
+      "params": {"corner_mode": "slow", "corner_vector": 0.6, "torque_vector": 1.0}
+    },
+    {
+      "id": "steer_no_vectoring", "name": "No torque vectoring", "short": "novector",
+      "description": "Old behaviour: same power on both rear wheels, no corner manoeuvre. Shows how much vectoring helps (expect understeer: wide bends).",
+      "params": {"torque_vector": 0.0, "corner_mode": "off"}
+    }
+  ]
+}

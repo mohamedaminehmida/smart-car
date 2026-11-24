@@ -761,6 +761,10 @@ def run_tracked(path, tmp_path, start=(0.0, 0.0, 0.0), seconds=8.0, overrides=No
     cfg.set("steer_mode", "servo")
     cfg.set("cam_calib_tilt", cfg["line_tilt"])     # the sim camera (20 deg down) IS the line view
     cfg.set("cam_calib_pan", cfg["line_pan"])
+    # [T3] the simulated camera IS the car's camera model: a measured geometry (the tracking turns the head only
+    # with a calibrated camera)
+    cfg.set("cam_calibrated", True)
+    cfg.set("cam_calib_quality", 90)
     for k, v in (overrides or {}).items():
         cfg.set(k, v)
     perception = None if fast else Perception(cfg)
@@ -879,3 +883,137 @@ def run_tracked(path, tmp_path, start=(0.0, 0.0, 0.0), seconds=8.0, overrides=No
     return dict(err=np.array(errs), states=states, speed=np.array(speeds), end_time=ends, pose=(px, pz, psi),
                 pan=np.array(pans), yaw=np.array(yaws), events=events, trace=trace, lap_time=lap_time,
                 travelled=travelled, reversed_m=reversed_m, cfg=cfg, pilot=pilot)
+
+
+# ==== [C] round 5: the REAL tape for calibration tests (3 cm, wrinkled, glossy floor, short, curved ...) ===========
+# What the team's track looks like on the first real videos (tests/data/real/sessions): silver duct tape, 3 cm
+# wide, wrinkled (the edges wander by a millimetre or two, crease lines across it are brighter / darker than the
+# tape), on a glossy grey-green floor with soft window / ceiling reflections, sometimes right beside the tape.
+# The geometry of one tape (its wrinkles, creases, reflections) is drawn ONCE from `seed` and stays the same in every
+# frame (it is the same piece of tape); only the sensor noise changes from frame to frame.
+REAL_FLOOR = (92, 104, 96)          # BGR grey-green
+REAL_TAPE = (205, 212, 208)         # silver
+
+
+class RealTape:
+    """A piece of real tape on the floor. Car frame metres: the centre line starts at (tape_x, z_from) heading
+    tape_psi_deg (+ right), runs `length` metres, bends with `curve_radius` (m, + = to the right, None = straight)
+    after `straight_m`. wrinkle: edge wander scale (1 = up to about +-0.9 mm, the real tape); creases: crease lines per
+    metre; width_scale: the visible width / nominal (a crumpled tape looks narrower); reflections: list of
+    (offset_m, width_m, level 0..255) soft bright streaks parallel to the tape (glossy floor beside it); blobs:
+    number of scattered soft reflections; light: brightness factor of the whole picture; blur_px: Gaussian blur
+    (sigma, pixels: focus / motion)."""
+
+    def __init__(self, tape=0.03, tape_x=0.0, tape_psi_deg=0.0, length=3.0, z_from=0.0, curve_radius=None,
+                 straight_m=0.0, wrinkle=1.0, creases=25, width_scale=1.0, reflections=(), blobs=0, light=1.0,
+                 blur_px=0.0, seed=7, noise=5):
+        self.tape, self.x0, self.psi, self.length, self.z_from = tape, tape_x, tape_psi_deg, length, z_from
+        self.radius, self.straight_m, self.light, self.blur_px, self.noise = curve_radius, straight_m, light, blur_px, noise
+        self.reflections, rng = list(reflections), np.random.default_rng(seed)
+        ds = 0.004
+        s = np.arange(0.0, length + ds / 2, ds)
+        k = np.where(s > straight_m, 0.0 if not curve_radius else 1.0 / curve_radius, 0.0)
+        head = math.radians(tape_psi_deg) + np.concatenate([[0.0], np.cumsum(k[:-1] * ds)])
+        x = tape_x + np.concatenate([[0.0], np.cumsum(np.sin(head[:-1]) * ds)])
+        z = z_from + np.concatenate([[0.0], np.cumsum(np.cos(head[:-1]) * ds)])
+        self.s, self.cx, self.cz, self.head = s, x, z, head
+
+        def wander(amp):
+            out = np.zeros_like(s)
+            for wl in (0.03, 0.07, 0.19):
+                out += amp * rng.uniform(0.3, 1.0) * np.sin(2 * math.pi * s / wl * rng.uniform(0.8, 1.25)
+                                                              + rng.uniform(0, 2 * math.pi))
+            return out / 2.0
+        half = 0.5 * tape * width_scale
+        eL, eR = wander(0.0006 * wrinkle), wander(0.0006 * wrinkle)
+        nx, nz = np.cos(head), -np.sin(head)                     # unit normal to the right of the direction
+        self.left = np.stack([x - nx * (half + eL), z - nz * (half + eL)], 1)
+        self.right = np.stack([x + nx * (half + eR), z + nz * (half + eR)], 1)
+        # crease lines: short segments across / diagonal to the tape, bright with a dark shadow beside them
+        self.creases = []
+        for _ in range(int(creases * length)):
+            i = int(rng.integers(0, len(s)))
+            a = head[i] + math.radians(rng.uniform(50, 130))     # mostly across the tape
+            ln = rng.uniform(0.4, 1.0) * tape
+            off = rng.uniform(-0.25, 0.25) * tape
+            c = np.array([x[i] + nx[i] * off, z[i] + nz[i] * off])
+            d = 0.5 * ln * np.array([math.sin(a), math.cos(a)])
+            self.creases.append((c - d, c + d, float(rng.uniform(0.0015, 0.003))))
+        self.blobs = [(float(rng.uniform(-0.6, 0.6)), float(rng.uniform(0.1, 1.5)), float(rng.uniform(0.02, 0.08)),
+                       float(rng.uniform(0.01, 0.03)), float(rng.uniform(0, 180)), int(rng.integers(170, 250)))
+                      for _ in range(blobs)]
+
+    @staticmethod
+    def _poly(cam, pts, k):
+        ok = cam.ground_depth(pts[:, 0], pts[:, 1]) > 0.02
+        if ok.sum() < 2:
+            return None
+        uv = cam.ground_to_pixel(pts[ok, 0], pts[ok, 1])
+        return np.round(np.clip((uv + 0.5) * k - 0.5, -60000, 60000) * 16).astype(np.int32)
+
+    @staticmethod
+    def _mask(cam, polys, k=4, lines=()):
+        h, w = cam.height, cam.width
+        big = np.zeros((h * k, w * k), np.uint8)
+        for p in polys:
+            if p is not None and len(p) >= 3:
+                cv2.fillPoly(big, [p], 255, shift=4)
+        for p, thick in lines:
+            if p is not None and len(p) >= 2:
+                cv2.polylines(big, [p], False, 255, max(1, int(thick)), cv2.LINE_8, shift=4)
+        return cv2.resize(big, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)[..., None] / 255.0
+
+    def render(self, cam, rng=None):
+        h, w, k = cam.height, cam.width, 4
+        img = np.zeros((h, w, 3), np.float32) + np.array(REAL_FLOOR, np.float32)
+        # glossy floor: a soft gradient (light from a window) and soft reflections
+        img *= (0.92 + 0.12 * np.linspace(0, 1, w))[None, :, None]
+        n = np.stack([np.cos(self.head), -np.sin(self.head)], 1)
+        for off, width, level in self.reflections:
+            c = np.stack([self.cx, self.cz], 1) + n * off
+            poly = np.vstack([c - n * width / 2, (c + n * width / 2)[::-1]])
+            a = cv2.GaussianBlur(self._mask(cam, [self._poly(cam, poly, k)], k)[..., 0], (0, 0), 4.0)[..., None]
+            img = img * (1 - a) + float(level) * a
+        for bx, bz, la, lb, ang, level in self.blobs:
+            t = np.linspace(0, 2 * math.pi, 24)
+            c, s_ = math.cos(math.radians(ang)), math.sin(math.radians(ang))
+            pts = np.stack([bx + la * np.cos(t) * c - lb * np.sin(t) * s_, bz + la * np.cos(t) * s_ + lb * np.sin(t) * c], 1)
+            a = cv2.GaussianBlur(self._mask(cam, [self._poly(cam, pts, k)], k)[..., 0], (0, 0), 2.5)[..., None]
+            img = img * (1 - a) + float(level) * a
+        tape = self._mask(cam, [self._poly(cam, np.vstack([self.left, self.right[::-1]]), k)], k)
+        shade = 1.0 + 0.05 * np.sin(np.arange(h) / 7.0)[:, None, None]
+        img = img * (1 - tape) + (np.array(REAL_TAPE, np.float32) * shade) * tape
+        bright, dark = [], []
+        for p0, p1, thick in self.creases:
+            seg = np.stack([p0, p1])
+            if not np.all(cam.ground_depth(seg[:, 0], seg[:, 1]) > 0.02):
+                continue
+            uv = cam.ground_to_pixel(seg[:, 0], seg[:, 1])
+            mid = cam.ground_to_pixel(np.array([(p0[0] + p1[0]) / 2]), np.array([(p0[1] + p1[1]) / 2 + thick]))
+            px = max(1.0, abs(float(mid[0, 1] - (uv[0, 1] + uv[1, 1]) / 2)) * k)
+            pp = np.round(np.clip((uv + 0.5) * k - 0.5, -60000, 60000) * 16).astype(np.int32)
+            bright.append((pp, px))
+            dark.append((pp + np.array([0, int(px * 16)], np.int32), px))
+        if bright:
+            a = self._mask(cam, [], k, bright) * tape
+            img = img * (1 - a) + 252.0 * a
+            a = self._mask(cam, [], k, dark) * tape
+            img = img * (1 - 0.45 * a)
+        img *= self.light
+        if self.blur_px > 0:
+            img = cv2.GaussianBlur(img, (0, 0), self.blur_px)
+        if rng is not None and self.noise:
+            img += rng.normal(0, self.noise * 0.6, (h, w, 1)).astype(np.float32)
+        return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def real_scene(**kw):
+    """Scene function for HeadSim: one RealTape (see above), the same piece of tape in every frame."""
+    tape = RealTape(**kw)
+    return lambda cam, rng: tape.render(cam, rng)
+
+
+# The team's car in round 5: the camera (CM3, full sensor: 54 deg in 4:3) about 8 cm above the floor.
+CAR5 = dict(TRUE_HEAD, cam_pitch_deg=30.0, cam_calib_tilt=75.0, cam_tilt_gain=1.0, cam_calib_pan=88.0,
+            cam_pan_gain=-1.0, cam_hfov_deg=54.0, cam_height_cm=8.0, cam_roll_deg=1.5, cam_pan_arm_cm=0.5,
+            cam_lens_arm_cm=2.0, cam_lens_up_cm=0.6)

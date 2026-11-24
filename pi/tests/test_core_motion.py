@@ -89,8 +89,24 @@ def test_the_autopilot_refuses_to_start_without_a_line(tmp_path):
     core = make_core(tmp_path)
     core.vision.result.frame_id = -1                       # nothing seen yet
     core._watch_line(time.time())
+    core.pan_t, core.tilt_t = float(core.cfg["line_pan"]), float(core.cfg["line_tilt"])   # already at the Line view
     core.set_autopilot(True)
     assert core.mode == "manual" and core.events[-1]["kind"] == "blocked"
+
+
+def test_autopilot_off_the_line_view_moves_the_head_then_gives_up_without_a_line(tmp_path):
+    core = make_core(tmp_path)
+    core.vision.result.frame_id = -1
+    core.pan_t, core.tilt_t = float(core.cfg["line_pan"]) + 30, float(core.cfg["line_tilt"]) + 20
+    core.set_autopilot(True)
+    assert core.mode == "manual" and core._auto_arm is not None   # armed: the head goes to the Line view first
+    assert abs(core.pan_t - float(core.cfg["line_pan"])) < 1e-6
+    t0 = time.time()
+    for i in range(int(5.0 / 0.02)):                         # longer than the 4 s wait, still no line
+        core.last_client = t0 + i * 0.02                     # the phone stays connected
+        core._tick(t0 + i * 0.02, 0.02)
+    assert core.mode == "manual" and core._auto_arm is None
+    assert any(e["kind"] == "blocked" for e in list(core.events)[-3:])
 
 
 def test_the_autopilot_needs_a_steady_centred_line(tmp_path):

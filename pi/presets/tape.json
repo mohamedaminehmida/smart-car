@@ -1,0 +1,53 @@
+{
+  "group": "Tape detection",
+  "order": 10,
+  "about": "Which bright band counts as the tape. Run 'Default' first, then the variant, from the same start point. Watch the Tracking view and the LINE chip.",
+  "presets": [
+    {
+      "id": "tape_default", "name": "Default", "short": "tape-def",
+      "description": "Reference: the tape detector exactly as shipped (undoes your own detector tweaks). Run it first in every comparison.",
+      "params": {"vision_mode": "tape", "tape_min_score": 0.9, "tape_contrast": 22, "check_tape_width": true,
+                 "tape_width_tol": 2.2, "tape_top_start": true, "tape_ground_motion": true, "floor_limit_auto": true,
+                 "tape_learned": true, "tape_model_weight": 0.7, "tape_colour_memory": true,
+                 "cam_exposure": "normal", "cam_ev": -1.0, "min_line_cm": 12}
+    },
+    {
+      "id": "tape_loose", "name": "Looser", "short": "tape-loose",
+      "description": "Accepts weaker tape: score 0.6, contrast 16, no width check, far-away starts allowed. For LINE LOST on clean tape; watch for window reflections being followed.",
+      "params": {"vision_mode": "tape", "tape_min_score": 0.6, "tape_contrast": 16, "check_tape_width": false,
+                 "tape_top_start": false, "min_line_cm": 10}
+    },
+    {
+      "id": "tape_strict", "name": "Stricter (anti-reflection)", "short": "tape-strict",
+      "description": "Strong anti-reflection: score 1.3, contrast 28, tight width check, darker picture (-1.5 EV). For glossy floor and windows; needs a good calibration. Watch for LINE WEAK on worn tape and in bends.",
+      "params": {"vision_mode": "tape", "tape_min_score": 1.3, "tape_contrast": 28, "check_tape_width": true,
+                 "tape_width_tol": 1.7, "tape_top_start": true, "tape_ground_motion": true, "floor_limit_auto": true,
+                 "cam_ev": -1.5, "min_line_cm": 16}
+    },
+    {
+      "id": "tape_short_exposure", "name": "Short exposure", "short": "tape-short",
+      "description": "Automatic exposure that prefers short times (less motion blur, a little more noise). Try at medium or race speed; compare the blur in the report and whether the first bend is kept.",
+      "params": {"vision_mode": "tape", "cam_exposure": "short", "cam_ev": -1.0}
+    },
+    {
+      "id": "tape_sport_exposure", "name": "Sport exposure 4 ms", "short": "tape-sport",
+      "description": "Exposure fixed at 4 ms, gain automatic: the sharpest tape at speed, but a darker, noisier picture in a dim room. Look at the Camera view before driving.",
+      "params": {"vision_mode": "tape", "cam_exposure": "sport", "cam_exposure_max_ms": 4.0, "cam_ev": -1.0}
+    },
+    {
+      "id": "tape_no_model", "name": "Hand-made score only", "short": "tape-nomodel",
+      "description": "Trained tape model off (it was trained on other footage). If the model rejects your tape, this one shows LINE LOCKED more often; watch for more false lines.",
+      "params": {"vision_mode": "tape", "tape_learned": false}
+    },
+    {
+      "id": "tape_no_motion_check", "name": "No floor-motion check", "short": "tape-nomotion",
+      "description": "Turns off 'a real line slides like the floor'. For a line lost as soon as the car moves (wrong speed estimate); watch for reflections followed while driving.",
+      "params": {"vision_mode": "tape", "tape_ground_motion": false}
+    },
+    {
+      "id": "tape_simple", "name": "Simple detector (fallback)", "short": "simple",
+      "description": "Plain brightness threshold and the old PID: no models, map, speed plan or gaze. Only checks that the car can follow at all; capped at the Safety knob's cruise.",
+      "params": {"vision_mode": "simple", "thr_mode": "auto", "thr_floor": 140, "thr_max": 255}
+    }
+  ]
+}

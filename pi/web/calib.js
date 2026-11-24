@@ -25,16 +25,18 @@ const SMART_TEXT = {
     intro: "The car measures its own camera and head from a <b>straight tape of known width</b>: it moves the head to about 15 positions, "
       + "reads the tape's two edges in each picture and solves everything at once (camera angle, roll, lens height, field of view, "
       + "how the two servos turn the head and its lever arms). About 30 seconds. The car never drives.",
-    todo: ["Put the car on a <b>straight, flat piece of tape</b>: at least 60 cm of straight tape in front of it.",
+    todo: ["Put the car on a <b>straight, flat piece of tape</b> (40 cm is enough, 60 cm or more is better; press wrinkles flat).",
       "Point the car <b>exactly along the tape</b>, tape under the middle of the car: this defines \"straight ahead\".",
-      "Check the live picture: the tape must be visible (move the head with the buttons under the picture if needed).",
-      "Measure the <b>tape width</b> with a ruler and type it. Press <b>Start</b> and do not touch the car."],
+      "Wait for the <b>pre-check</b> below to turn green (it says what to change; move the head with the buttons under the picture).",
+      "Measure the <b>tape width</b> with a ruler and type it. Optional: the lens height, from the floor to the <b>middle of the lens</b> "
+      + "(not the top of the camera), with the head where it is now.",
+      "Press <b>Start</b> and do not touch the car. At the end, compare the rings in the picture and press <b>Accept</b> (or Reject)."],
   },
   remount: {
     intro: "Use this after the camera was <b>taken off and put back</b> (it is held by a pin, so it never sits exactly the same). "
       + "The servo model is kept; only how the camera sits on its bracket (angle, roll, yaw, lens height) is measured again. About 10 seconds.",
     todo: ["Put the car on a <b>straight piece of tape</b>, pointing along it, tape under the middle of the car.",
-      "Press <b>Start</b> and do not touch the car."],
+      "Wait for the <b>pre-check</b> below to turn green, press <b>Start</b> and do not touch the car; then Accept or Reject."],
   },
 };
 const VALUE_LABEL = { cam_pitch_deg: "camera angle at the reference tilt (deg)", cam_roll_deg: "roll on the bracket (deg)",
@@ -57,13 +59,48 @@ $("calModes").addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (b && !(calibState && calibState.step)) setMode(b.dataset.mode);
 });
+/* [C] round 5: the live pre-check, the review (Accept / Reject), what the solver did, the log */
+const LEVEL_NAME = { chain: "whole head", fov_fixed: "fewer unknowns", single: "one view", remount: "camera mount", manual: "nothing saved" };
+function renderPre(c) {
+  const p = c.precheck, box = $("calPre");
+  box.hidden = !!c.step || !!c.pending;
+  if (!p) { box.dataset.verdict = "none"; $("calPreVerdict").textContent = "Pre-check: waiting for the camera..."; return; }
+  box.dataset.verdict = p.verdict;
+  $("calPreVerdict").textContent = { green: "Ready to calibrate", amber: "Can calibrate, but...", red: "Not ready" }[p.verdict] || "";
+  $("calPreItems").innerHTML = p.items.map((i) => `<li class="${i.level}">${G.esc(i.text)}</li>`).join("");
+  $("calPreTodo").textContent = p.todo || "";
+}
+function renderDetails(r) {
+  $("calExplain").innerHTML = (r.explain || []).map((t) => `<li>${G.esc(t)}</li>`).join("");
+  const m = r.manual;
+  $("calManual").hidden = !m;
+  if (m) {
+    const g = m.best_guess || {};
+    $("calManualTable").innerHTML = (g.cam_pitch_deg !== undefined
+      ? `<tr><td>best guess (NOT saved, ${G.esc(LEVEL_NAME[g.level] || g.level)}, quality ${g.quality})</td><td>camera ${fmt(g.cam_pitch_deg)}&deg; down at tilt ${fmt(g.cam_calib_tilt, 0)}, lens ${fmt(g.cam_height_cm)} cm, view ${fmt(g.cam_hfov_deg)}&deg;</td></tr>` : "")
+      + (m.views || []).map((v) => `<tr><td>pan ${fmt(v.pan, 0)} tilt ${fmt(v.tilt, 0)}</td><td>${v.tape ? `rows ${v.rows.join("-")}, `
+        + `width ${fmt(v.width_px_bottom, 0)} px (bottom) / ${fmt(v.width_px_top, 0)} px (top), vanishing point ${v.vanishing_px ? v.vanishing_px.map((x) => fmt(x, 0)).join(", ") : "--"}, sharpness ${fmt(v.sharp, 2)}`
+        : "no tape"}</td></tr>`).join("");
+    $("calManualHow").innerHTML = (m.how || []).map((t) => `<li>${G.esc(t)}</li>`).join("");
+  }
+  $("calAttempts").innerHTML = (r.attempts || []).map((a) => `<tr><td>${G.esc(LEVEL_NAME[a.level] || a.level)}, ${a.tier}</td>`
+    + `<td>${a.skipped ? "not tried" : a.ok ? `passed (quality ${a.quality})` : `refused (quality ${a.quality})`}</td><td>${G.esc(a.why || "")}</td></tr>`).join("");
+}
+$("calAccept").onclick = () => G.send({ t: "calib_accept" });
+$("calReject").onclick = () => G.send({ t: "calib_reject" });
+
 function renderSmart(c, cfg) {
   const running = c.step === mode, r = c.results && c.results[mode];
+  const waiting = !!(c.pending && c.pending.kind === mode);
+  renderPre(c);
   $("calRun").textContent = c.step ? "Cancel" : r ? "Start again" : "Start";
   $("calRun").classList.toggle("danger", !!c.step);
+  $("calLogDl").href = `/api/calibration/last.zip?kind=${mode}`;
   let msg = "", cls = "";
   if (c.step) msg = `${c.phase}...`;
+  else if (waiting) { msg = `Result ready (quality ${c.pending.quality}/100): compare, then Accept or Reject.`; cls = "ok"; }
   else if (c.error && c.error.startsWith(mode)) { msg = c.error.slice(mode.length + 2); cls = "bad"; }
+  else if (r && r.ok && r.decision === "rejected") { msg = "Rejected: the previous calibration is kept."; cls = "bad"; }
   else if (r && r.ok) { msg = mode === "smart" ? "Calibration saved." : "Camera mount saved."; cls = "ok"; }
   else if (mode === "remount" && !(cfg.cam_calib_quality > 0)) msg = "Run the Smart calibration once first.";
   else if (cfg.cam_calib_quality > 0) msg = `Last calibration: quality ${cfg.cam_calib_quality}/100.`;
@@ -75,14 +112,20 @@ function renderSmart(c, cfg) {
   if (r && !running) {
     box.classList.toggle("bad", !r.ok);
     $("smartScore").textContent = `${r.quality}/100`;
-    $("smartVerdict").textContent = (r.ok ? "saved" : "NOT saved") + ` - ${r.n_views} views, fit ${fmt(r.rms_px, 2)} px`
-      + (r.final_width_cm ? `, tape now measures ${fmt(r.final_width_cm, 2)} cm` : "") + (r.lag_ms ? `, servo lag ${r.lag_ms} ms` : "");
-    $("smartChecks").innerHTML = r.checks.map((k) => `<li class="${k.ok ? "" : "bad"}">${G.esc(k.text)}`
+    const state = waiting ? "waiting for you" : r.decision === "rejected" ? "rejected" : r.ok ? "saved" : "NOT saved";
+    $("smartVerdict").textContent = `${state} - ${LEVEL_NAME[r.level] || r.level || ""}${r.tier === "relaxed" ? " (relaxed limits)" : ""}, `
+      + `${r.n_views} views, fit ${fmt(r.rms_px, 2)} px`
+      + (r.final_width_cm ? `, tape now measures ${fmt(r.final_width_cm, 2)} cm (before: ${fmt(r.final_width_before_cm, 1)})` : "")
+      + (r.lag_ms ? `, servo lag ${r.lag_ms} ms` : "");
+    $("smartChecks").innerHTML = (r.checks || []).map((k) => `<li class="${k.ok ? "" : k.level === "warn" ? "warn" : "bad"}">${G.esc(k.text)}`
       + (k.fix ? `<small>${G.esc(k.fix)}</small>` : "") + "</li>").join("")
-      + (r.lag_note ? `<li class="bad">${G.esc(r.lag_note)}</li>` : "");
-    $("smartValues").innerHTML = Object.keys(r.values).map((k) => `<tr><td>${VALUE_LABEL[k] || k}</td><td>${fmt(r.before[k], 2)}</td>`
-      + `<td>&rarr; ${fmt(r.values[k], 2)}${r.sigma && r.sigma[k] !== undefined ? ` &plusmn;${fmt(r.sigma[k], 2)}` : ""}</td></tr>`).join("");
+      + (r.lag_note ? `<li class="warn">${G.esc(r.lag_note)}</li>` : "");
+    const vals = r.values || {}, before = r.before || {};
+    $("smartValues").innerHTML = Object.keys(vals).map((k) => `<tr><td>${VALUE_LABEL[k] || k}</td><td>${fmt(before[k], 2)}</td>`
+      + `<td>&rarr; ${fmt(vals[k], 2)}${r.sigma && r.sigma[k] !== undefined && r.sigma[k] !== null ? ` &plusmn;${fmt(r.sigma[k], 2)}` : ""}</td></tr>`).join("");
     $("smartView").textContent = r.view ? r.view.text : "";
+    $("calReview").hidden = !waiting;
+    renderDetails(r);
   }
 }
 const fmt = (x, d = 1) => (x === null || x === undefined || Number.isNaN(x)) ? "--" : (+x).toFixed(d);
@@ -113,7 +156,7 @@ document.addEventListener("g7:hello", () => { if (marksOn) pushMarks(); });   //
 /* ------------------------------------------------------------ open / close */
 function openDialog(wanted) {
   const cfg = G.cfg;
-  $("smartTape").value = cfg.tape_width_cm !== undefined ? cfg.tape_width_cm : 5;
+  $("smartTape").value = cfg.calib_expect_tape_cm > 0 ? cfg.calib_expect_tape_cm : cfg.tape_width_cm !== undefined ? cfg.tape_width_cm : 3;
   setMode(typeof wanted === "string" ? wanted : "smart");
   $("cH").value = cfg.cam_height_cm !== undefined ? cfg.cam_height_cm : 12;
   $("cArmL").value = cfg.cam_lens_arm_cm !== undefined ? cfg.cam_lens_arm_cm : 2;
@@ -160,7 +203,10 @@ $("calRun").onclick = () => {
     const tape = +$("smartTape").value, H = +$("smartH").value;
     if (!(tape >= 1 && tape <= 15)) { G.toast("Tape width: measure it with a ruler (1-15 cm).", "warn"); return; }
     if ($("smartH").value !== "" && !(H >= 3 && H <= 40)) { G.toast("Lens height: 3-40 cm, or leave it empty.", "warn"); return; }
-    G.send({ t: "calib_run", step: mode, tape_cm: tape, height_cm: H || 0, board: mode === "smart" && $("smartBoard").checked });
+    if (calibState && calibState.precheck && calibState.precheck.verdict === "red")
+      G.toast("The pre-check is red: " + calibState.precheck.todo + " (starting anyway: the car also searches by itself)", "warn");
+    G.send({ t: "calib_run", step: mode, tape_cm: tape, height_cm: H || 0, board: mode === "smart" && $("smartBoard").checked,
+             review: true });
     return;
   }
   if (s === "height") {

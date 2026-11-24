@@ -473,6 +473,10 @@ def test_auto_view_looks_further_when_faster_and_never_at_the_walls(tmp_path):
             assert e["pitch_deg"] <= prev["pitch_deg"] + 1e-6 and e["far_cm"] >= prev["far_cm"] - 1e-6
             assert e["near_cm"] >= prev["near_cm"] - 1e-6
         prev = e
+    # ([T2] round 5b: the minimum look-ahead is 70 cm now - with the 8 cm camera 45 cm lost the 30 cm bend, a 16 cm
+    # hole and a box on the line in the end-to-end simulator - and at 70 cm this head is already near its flattest
+    # wall-free view: the speed dependence is checked from the old 45 cm minimum)
+    cfg.set("view_look_min_cm", 45)
     slow, fast = viewpoint.best_view(cfg, 0.1)[2], viewpoint.best_view(cfg, 0.8)[2]
     assert fast["pitch_deg"] < slow["pitch_deg"] - 3 and "must see" in fast["text"]
     # the steepest view that does the job: one servo degree steeper would not see far enough
@@ -512,10 +516,11 @@ def test_auto_view_reads_the_speed_mode_and_the_override(tmp_path):
                      ("override", dict(drive_profile="guide", speed_override_mps=0.48))):
         cfg = _car_cfg(tmp_path / name, **kw)
         views[name] = viewpoint.best_view(cfg, viewpoint.cruise_speed_mps(cfg))[2]
-    assert views["guide"]["speed_mps"] == pytest.approx(0.35, abs=0.01)
+    assert views["guide"]["speed_mps"] == pytest.approx(0.30, abs=0.01)          # ([T2] guide pace, was 0.35)
     assert views["override"]["speed_mps"] == pytest.approx(0.48, abs=0.01)
-    assert views["override"]["look_cm"] > views["guide"]["look_cm"]
-    assert views["override"]["pitch_deg"] < views["guide"]["pitch_deg"]          # faster: looks flatter
+    assert views["override"]["look_cm"] >= views["guide"]["look_cm"]       # ([T2] both within the 70 cm minimum now)
+    # faster: looks flatter ([T2] or as flat: both are within the 70 cm minimum look-ahead of round 5b)
+    assert views["override"]["pitch_deg"] <= views["guide"]["pitch_deg"]
     g = _car_cfg(tmp_path / "g2", drive_profile="guide")
     assert viewpoint.braking_mps2(g) <= 0.5 + 1e-9                               # guide brakes gently
     assert GazeController.obeys_requests                                         # core's [T] fallback stays idle
@@ -529,7 +534,9 @@ def test_auto_view_button_and_the_teams_old_view(tmp_path):
     core.handle({"t": "cam_auto_view"}, core.driver)
     exp = core.snapshot()["calib"]["view"]
     assert core.cfg["line_tilt"] == exp["tilt"] and core.tilt_t == exp["tilt"] and exp["tilt"] > 62
-    assert exp["near_cm"] < old["near_cm"] and not exp["sees_horizon"] and exp["far_cm"] < 90
+    # ([T2] the top of the picture reaches ~110 cm with the 70 cm minimum look-ahead of round 5b, still below the
+    # floor limit: no wall, no horizon)
+    assert exp["near_cm"] < old["near_cm"] and not exp["sees_horizon"] and exp["far_cm"] < core.cfg["view_far_limit_cm"]
     assert any(e["text"].startswith("Auto view") for e in core.events)
     # never calibrated on this car: explained, not applied (the hand-made view stays)
     core.cfg.set("cam_calib_done", 0)
@@ -624,7 +631,10 @@ def test_head_requests_work_with_the_gaze_switched_off_and_the_head_returns(tmp_
 
 
 def test_auto_view_at_engage_and_base_tilt_follows_the_speed(tmp_path, pose_aware):
-    cfg = _car_cfg(tmp_path, auto_gaze=True, auto_view=True, line_pan=90, line_tilt=62, auto_speed=40, car_speed_mps=0.5)
+    # ([T2] with the old 45 cm minimum look-ahead: at the 70 cm default of round 5b this head is already near its
+    # flattest wall-free view at cruise, so the speed dependence shows below it)
+    cfg = _car_cfg(tmp_path, auto_gaze=True, auto_view=True, line_pan=90, line_tilt=62, auto_speed=40, car_speed_mps=0.5,
+                   view_look_min_cm=45)
     g, pilot = GazeController(), _Pilot(v=0.0)
     out, t = _drive(g, cfg, pilot, 0.0, 1.0)
     cruise_view = viewpoint.best_view(cfg, viewpoint.cruise_speed_mps(cfg))

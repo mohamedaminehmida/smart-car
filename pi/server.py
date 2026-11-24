@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from car import session_log
+from car import calib_log, session_log
 from car.core import VIEWS, CarCore
 from car.hardware import Hardware, NullHardware
 
@@ -178,6 +178,47 @@ def sessions_delete(name: str):
     return {"deleted": name}
 
 
+# -- test presets [U] (car/presets.py): the console reloads the list when snapshot()["presets"]["rev"] changes -----
+@app.get("/api/presets")
+def presets_list():
+    return JSONResponse(core.presets.catalog(), headers={"Cache-Control": "no-store"})
+
+
+# -- [C] calibration logs (car/calib_log.py): one folder per calibration / self-test run -------------------
+def _calib_root():
+    cal = getattr(core, "calib", None)
+    return cal.log.root if cal is not None else calib_log.default_root()
+
+
+@app.get("/api/calibration/logs")
+def calibration_logs():
+    root = _calib_root()
+    return JSONResponse({"logs": [calib_log.summary(root, n) for n in calib_log.list_logs(root)[:30]]},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/calibration/last.zip")
+def calibration_last(n: int = 1, kind: str = ""):
+    """The newest calibration log(s) in one zip (kind: smart / remount / selftest, or all)."""
+    root = _calib_root()
+    names = [x for x in calib_log.list_logs(root) if not kind or x.endswith("_" + kind)][:max(1, min(n, 20))]
+    if not names:
+        raise HTTPException(404, "no calibration log yet: run Calibrate camera or Check my setup first")
+    cal = getattr(core, "calib", None)
+    if cal is not None:
+        cal.log.flush(2.0)                  # the last run's files may still be in the writer's queue
+    return _zip_response([calib_log.log_dir(root, x) for x in names],
+                         f"calibration-{names[0]}.zip" if len(names) == 1 else f"calibration-last{len(names)}.zip")
+
+
+@app.get("/api/calibration/{name}/download")
+def calibration_download(name: str):
+    folder = calib_log.log_dir(_calib_root(), name)
+    if folder is None:
+        raise HTTPException(404, "no such calibration log")
+    return _zip_response([folder], f"calibration-{name}.zip")
+
+
 class FreshFiles(StaticFiles):
     """The console files change with every update: make the browser re-check them each time (no Ctrl+F5 needed)."""
 
@@ -196,14 +237,26 @@ def main():
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--dev", action="store_true", help="no shield, synthetic camera")
+    ap.add_argument("--sim", action="store_true",
+                    help="simulated car (car/simcar.py): motors, steering, head and camera of a car on a taped floor; "
+                         "every button works. Settings go to car_config_sim.json unless --config is given")
+    ap.add_argument("--track", default=None, help="with --sim: straight, s_curve, corner, zigzag90, zigzag120, holes, "
+                                                  "loop (also Tuning > Simulator)")
     ap.add_argument("--camera", default="auto", choices=["auto", "picamera2", "opencv", "synthetic"])
     ap.add_argument("--https", action="store_true", help="serve over HTTPS (run scripts/gen_cert.sh first)")
-    ap.add_argument("--config", default=os.path.join(HERE, "car_config.json"))
+    ap.add_argument("--config", default=None, help="settings file (default car_config.json, car_config_sim.json "
+                                                   "with --sim)")
     ap.add_argument("--sessions", default=None, help="folder for the autopilot sessions (default pi/recordings/sessions)")
     args = ap.parse_args()
 
-    core = CarCore(args.config, NullHardware() if args.dev else Hardware(),
-                   "synthetic" if args.dev else args.camera)
+    config = args.config or os.path.join(HERE, "car_config_sim.json" if args.sim else "car_config.json")
+    if args.sim:
+        from car.simcar import make_sim_core
+        core = make_sim_core(config, track=args.track)
+        print(f"simulated car on track '{core.camera.sim.track.name}': open http://localhost:{args.port}")
+    else:
+        core = CarCore(config, NullHardware() if args.dev else Hardware(),
+                       "synthetic" if args.dev else args.camera)
     if args.sessions:
         core.sessions.root = os.path.abspath(args.sessions)
     ssl = {}

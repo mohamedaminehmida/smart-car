@@ -47,9 +47,10 @@ from dataclasses import replace
 import numpy as np
 
 from .camera_pose import pose_to_servo, servo_to_pose
-from .controller import AutoOutput, _curvature_profile, clamp
+from .controller import AutoOutput, _curvature_profile, _resample, clamp
 from .drive import vector_torque, vectored_yaw_gain
-from .linemap import C_NEW_MAX, MIN_FIRST_LOCK, arc, line_points, predict_from, resample, tangents, to_frame, to_world
+from .linemap import (C_NEW_MAX, MIN_FIRST_LOCK, SPREAD_SKIP_DEG, arc, line_points, predict_from, resample, tangents,
+                      to_frame, to_world)
 
 PRIO_AMBIGUOUS, PRIO_CORNER, PRIO_RECOVER = 1, 2, 3
 
@@ -213,6 +214,9 @@ class Hypotheses:
             return res
         self.last_id = res.frame_id
         self.used, self.note = "chosen", ""
+        if m.spread_deg(res.ts) > SPREAD_SKIP_DEG:
+            self.note = "head moving: frame not used"     # [T2] (see linemap.SPREAD_SKIP_DEG)
+            return res
         shift = max(float(cfg["wheelbase_cm"]) / 100.0, 0.05) if cfg["steer_mode"] == "servo" else 0.0
         cands, pose = self._candidates(res, prof, shift)
         self._cands, self._ts, self._pose = cands, res.ts, pose
@@ -908,10 +912,53 @@ def find_corner(P, k_reach, min_angle_deg=35.0):
     a, b = max(i0 - 3, 0), min(i1 + 3, len(Pg) - 1)
     h0, h1 = math.atan2(T[a, 0], T[a, 1]), math.atan2(T[b, 0], T[b, 1])
     angle = (h1 - h0 + math.pi) % (2 * math.pi) - math.pi
+    # [T2] a corner whose exit leaves the picture by its side is seen with a short exit (6-10 cm): the smoothed
+    # tangent there is pulled back towards the first leg (the smoothing pads the end) and the corner "vanished"
+    # half-way through the approach (end-to-end simulator, 90 deg zigzag). The raw chords on either side of the
+    # sharpest point measure it as it is.
+    R = _resample(np.asarray(P, np.float64), 0.02)
+    iv = i0 + int(np.argmax(np.abs(kap[i0:i1 + 1])))
+    vertex = Pg[iv].copy()
+    if len(R) == len(Pg):
+        p0, p1 = R[max(iv - 6, 0)], R[max(iv - 1, 0)]
+        q0, q1 = R[min(iv + 1, len(R) - 1)], R[min(iv + 6, len(R) - 1)]
+        if math.hypot(*(p1 - p0)) > 0.03 and math.hypot(*(q1 - q0)) > 0.03:
+            raw = (math.atan2(*(q1 - q0)) - math.atan2(*(p1 - p0)) + math.pi) % (2 * math.pi) - math.pi
+            if raw * angle >= 0.0 and abs(raw) > abs(angle) and float(s[-1] - s[i1]) < 0.12:
+                angle = raw          # (only for a short exit: elsewhere the raw chords add the map's own jitter)
+                h0 = math.atan2(*(p1 - p0))
+            # the corner point: where the two legs meet (exact for a kink, the virtual corner of a rounded one)
+            u = np.array([math.sin(h0), math.cos(h0)])
+            w = np.array([math.sin(h0 + angle), math.cos(h0 + angle)])
+            den = u[0] * w[1] - u[1] * w[0]
+            if abs(den) > 0.2:
+                t = ((q0 - p1)[0] * w[1] - (q0 - p1)[1] * w[0]) / den
+                cand = p1 + t * u
+                if math.hypot(*(cand - R[iv])) < 0.08:
+                    vertex = cand
     if abs(angle) < math.radians(min_angle_deg):
         return None
     return {"s0": float(s[i0]), "s1": float(s[i1]), "angle": angle, "side": 1 if angle > 0 else -1, "i0": i0, "i1": i1,
-            "P": Pg, "s": s, "exit_m": float(s[-1] - s[i1])}
+            "P": Pg, "s": s, "exit_m": float(s[-1] - s[i1]),
+            "k_peak": float(np.abs(kap[i0:i1 + 1]).max()), "vertex": vertex, "h_in": h0}
+
+
+def smooth_cut_m(c, k_reach):
+    """How far (m) the car would leave the line if it just drove a corner found by find_corner at the tightest
+    radius it can steer (1 / k_reach), without stopping: the arc tangent to both legs passes this far from the
+    corner. A kink of angle a: R (1 / cos(a/2) - 1) (27 deg: 0.7 cm, 45 deg: 2 cm, 90 deg: 10 cm); a bend whose
+    tightest radius r (1 / its peak curvature, measured over 10 cm chords) is below R: (R - r) (1 / cos(a/2) - 1).
+
+    [T2] (round 5b, end-to-end simulator): the manoeuvre used to start on every corner tighter than the lock,
+    also on the 25 deg kink of an S-bend and the chicane of the loop (full lock, creep, stop-and-search in the
+    middle of a bend the models drive within 1-2 cm). Now only where driving it smoothly would cost more than
+    `CUT_TOL_M`."""
+    a = abs(float(c["angle"]))
+    if a < 1e-3 or not math.isfinite(k_reach) or k_reach <= 0.0:
+        return 0.0
+    R = 1.0 / k_reach
+    r = min(1.0 / max(float(c.get("k_peak", 0.0)), 1e-3), R)
+    return (R - r) * (1.0 / max(math.cos(min(a, math.radians(170.0)) / 2.0), 0.05) - 1.0)
 
 
 def fit_entry(c, L, k_turn, max_wait=0.40, converge=0.15):
@@ -969,7 +1016,17 @@ def fit_entry(c, L, k_turn, max_wait=0.40, converge=0.15):
 
 class Corner:
     """Sharp-corner manoeuvre (see the module docstring, point 3). Phases: None -> approach (creep, look into the
-    exit) -> turn (full lock + torque vectoring, started where `fit_entry` says) -> None."""
+    exit) -> turn (full lock + torque vectoring, started where `fit_entry` says) -> None.
+
+    [T2] (round 5b, end-to-end simulator) The plan is kept in the odometry frame: the corner point, the heading of
+    the first leg and of the exit. The camera sees little during a sharp turn (the head turned, the car rotating,
+    pieces of tape crossing the picture), so the turn is driven on that plan: it ends when the car points along the
+    exit (odometry), and while turning the front axle's distance to the planned corner is watched. A corner sharper
+    than the car can turn (120 deg: an arc of the tightest radius swings 15-25 cm off the line) is finished with a
+    small reverse instead of a big swing: when the front axle gets `REV_ERR_M` away from the corner with more than
+    `REV_MIN_DEG` still to turn, the car stops, beeps, backs up at most `recover_reverse_cm` (10 cm at most) with
+    the steering the other way - which turns its nose further into the exit - then turns forward again. Sub-phases
+    of "turn": fwd, stop, beep, back."""
     NEAR_M = 0.45            # the corner is handled when it starts within this distance of the front axle
     LOOK_M = 0.30            # ... and the head looks into the exit from here
     RELEASE_DEG = 10.0       # the model takes the steering back when this little turn is left
@@ -978,6 +1035,19 @@ class Corner:
     HOLD_M = 0.22            # from this distance the car is held on the first leg until the entry point
     MAX_TURN_S = 6.0         # a turn never lasts longer than this
     INSIDE_M = 0.025         # the turn ends early when the front axle gets this far inside the line
+    CUT_TOL_M = 0.03         # [T2] a corner driven smoothly at full lock would leave the line by more than this
+    REV_ERR_M = 0.05         # [T2] front axle this far from the planned corner while turning ...
+    REV_MIN_DEG = 25.0       # ... with more than this still to turn: back up a little
+    REV_MAX_M = 0.10         # [T2] never more than this per corner (and never more than recover_reverse_cm)
+    BEEP_S = 0.6             # [T2] between the warning beep and the first movement backwards
+    REV_FIT_M = 0.08         # [T2] ... only for a corner whose best forward-only arc swings further than this
+    REV_ANGLE_DEG = 100.0    # [T2] ... and that turns at least this much (a distorted map never backs the car up)
+    #                          ([T3] not at 90 deg: backing up with the wheels the other way took the front axle
+    #                          5 -> 13 cm off the exit there)
+    CONFIRM_N = 3            # [T2] a corner must be seen in this many frames in a row before a turn is planned
+    EXIT_FRAMES = 2          # [T2] after the rotation: along the planned exit until this many frames are accepted
+    EXIT_MAX_M = 0.25        # ... or for at most this distance
+    ON_LEG_M = 0.06          # [T2] ... with the front axle this close to its first leg
 
     def __init__(self, linemap):
         self.map = linemap
@@ -996,11 +1066,20 @@ class Corner:
         self.turn_t0 = 0.0
         self.vector = 0.0
         self.steer_cmd = None
-        self.fit = None              # (wait m, odometry distance, side, turn rad) of the last entry fit (approach)
+        self.speed_cmd = None        # [T2] % of power (negative: backwards) imposed by the manoeuvre, or None
+        self.fit = None              # [T2] dict: the last entry fit of the approach, in the odometry frame
+        self.geo = None              # [T2] (corner point, first-leg heading, exit heading) odometry frame, turning
+        self.sub = None              # [T2] fwd / stop / beep / back
+        self.seen_n, self._seen_fid, self._seen_angle = 0, None, None
+        self.exit_from, self.exit_acc = 0.0, 0
+        self.sub_t0 = 0.0
+        self.rev_from = None
+        self.reversed_m = 0.0
+        self.events = []
 
     def step(self, pilot, out, cfg, prof, now, dt):
         m = self.map
-        self.cap = self.head = self.steer_cmd = None
+        self.cap = self.head = self.steer_cmd = self.speed_cmd = None
         self.vector = 0.0
         mode = cfg["corner_mode"]
         if mode == "off" or cfg["steer_mode"] != "servo" or out.stop or out.state not in ("follow", "memory"):
@@ -1016,56 +1095,45 @@ class Corner:
         v_corner = clamp(0.35 * math.sqrt(prof.lat_accel / max(k_turn, 1e-3)), v_creep, 0.25)
         heading = m.odo.pose[2]
         if self.phase == "turn":
-            # full lock until the car points along the line beyond the corner (or it has turned what was planned)
-            turned = self.side * (heading - self.turn_from)
-            rem, aim, inside = None, None, False
-            if ref is not None and len(ref["P"]) >= 6:
-                P = ref["P"][~ref["pred"]] if (~ref["pred"]).sum() >= 6 else ref["P"]
-                front = np.array([0.0, L])
-                ahead = np.nonzero(np.hypot(*(P - front).T) < 0.25)[0]
-                j = int(ahead[-1]) if ahead.size else len(P) - 1
-                t = P[j] - P[max(j - 4, 0)]              # direction of the line there, over 8 cm
-                rem, aim = self.side * math.atan2(t[0], t[1]), P[j]
-                # where the line is beside the front axle (+ = to its right): a bend that is long rather than
-                # sharp (a hairpin the car CAN drive) would be cut on the inside by holding full lock to its end
-                k = int(np.argmin(((P - front) ** 2).sum(1)))
-                tk = P[min(k + 1, len(P) - 1)] - P[max(k - 1, 0)]
-                nk = math.hypot(*tk)
-                if nk > 1e-6:
-                    e = float(((P[k] - front)[0] * tk[1] - (P[k] - front)[1] * tk[0]) / nk)
-                    inside = self.side * e < -self.INSIDE_M and turned > 0.4 * self.turn_angle
-            release = math.radians(self.RELEASE_DEG)
-            self.plan = dict(self.plan or {}, turned=round(math.degrees(turned)),
-                             left=None if rem is None else round(math.degrees(rem)))
-            if (rem is not None and rem <= release) or turned >= self.turn_angle + math.radians(25.0) or inside \
-                    or (rem is None and turned >= self.turn_angle - release) or now - self.turn_t0 > self.MAX_TURN_S:
-                self.phase = None
-                self.done_at = m.odo.distance
-            else:
-                self.steer_cmd, self.vector, self.cap = float(self.side), boost, v_corner
-                if aim is not None:
-                    self._look(ref, L, now, aim)
+            self._turn(ref, cfg, now, dt, L, boost, v_corner, heading)
             return
         if ref is None:
             self.phase = None
             return
-        c = find_corner(ref["P"], k_lock)
-        again = self.done_at is not None and m.odo.distance - self.done_at < self.AGAIN_M
+        # [T2] only the line really seen (a predicted continuation bends with the last curvature measured: it is
+        # no evidence of a corner), and only a corner the car cannot simply drive at full lock within CUT_TOL_M
+        seen = ref["P"][~ref["pred"]] if (~ref["pred"]).sum() >= 6 else ref["P"]
+        c = find_corner(seen, k_lock)
+        if c is not None:
+            cut = smooth_cut_m(c, k_lock)
+            if cut < self.CUT_TOL_M * (0.7 if self.phase == "approach" else 1.0):
+                c = None
+            else:
+                c["cut_m"] = cut
+        if c is not None and not self._witnessed(c, cfg, k_lock):
+            c = None
+        if c is not None and self.fit is not None and c["side"] != self.fit["side"]:
+            c = None        # [T2] a corner planned to one side does not flip to the other (a misread map, mid-turn)
+        again =self.done_at is not None and m.odo.distance - self.done_at < self.AGAIN_M
         v = max(m.odo.v_now, 0.0)
         # how far the car rolls while the steering slews to full lock (+ half the 2 cm grid of the entry fit)
         lead = v * ((1.0 - abs(float(getattr(pilot, "steer", 0.0)))) / max(float(cfg["steer_slew"]), 1.0) * 0.5
                     + dt) + 0.01
         if (c is None or again) and self.phase == "approach" and self.fit is not None and not again:
-            # the corner was being approached with a fitted entry, and it slipped out of the planner's window just
-            # before the entry (it is now under / behind the front axle): the odometry says when to turn
-            wait0, dist0, side, turn = self.fit
-            rolled = m.odo.distance - dist0
-            if rolled < 0.15 and wait0 - rolled <= lead:
-                self._start_turn(heading, turn, boost, v_corner, now, side)
+            # [T2] the corner was being approached with a fitted entry and it left the planner's view (the exit
+            # leaves the picture by its side, the head looks elsewhere, the first leg slips under the camera's near
+            # edge): the plan is kept in the odometry frame and driven to by odometry, on the first leg as
+            # remembered, up to the entry (end-to-end simulator: the approach used to be dropped 20 cm before a
+            # 90 deg corner and the car drove into it at cruise speed)
+            if self._by_odometry(m, cfg, now, lead, boost, v_corner, heading):
                 return
-            if rolled < 0.15 and wait0 - rolled <= 0.12:
-                self.cap = v_corner                       # (keep the plan: the entry is a few cm ahead)
-                return
+        if m.last_id != self._seen_fid:
+            # (counted once per camera frame: the same corner, same side, about the same angle)
+            self._seen_fid = m.last_id
+            same = c is not None and self._seen_angle is not None and c["side"] * self._seen_angle > 0 \
+                and abs(c["angle"] - self._seen_angle) < math.radians(30.0)
+            self.seen_n = (self.seen_n + 1 if same else 1) if c is not None else 0
+            self._seen_angle = None if c is None else c["angle"]
         if c is None or again:
             self.phase, self.fit = None, None
             return
@@ -1080,47 +1148,286 @@ class Corner:
             self.phase = None
             return
         self.phase = "approach"
-        self.plan = {"d_cm": round(d * 100), "angle": round(math.degrees(c["angle"])), "exit_cm": round(c["exit_m"] * 100)}
+        self.plan = {"d_cm": round(d * 100), "angle": round(math.degrees(c["angle"])),
+                     "exit_cm": round(c["exit_m"] * 100), "cut_cm": round(c.get("cut_m", 0.0) * 100, 1)}
+        look_pt = c["P"][min(c["i1"] + 10, len(c["P"]) - 1)]
         if d <= self.LOOK_M:
-            k = min(c["i1"] + 10, len(c["P"]) - 1)
-            self._look(ref, L, now, c["P"][k], c)
+            self._look(ref, L, now, look_pt, c)
         seen_exit = c["exit_m"] >= self.MIN_EXIT_M and self._seen_beyond(ref, c)
         if mode != "auto":
             return
         fit = fit_entry(c, L, k_turn) if seen_exit else None
+        leg = self._leg(c)
+        # [T2] a plan is made (and a turn started) only on a corner seen in SEVERAL frames, alike, with the car on
+        # its first leg: at race speed a map bent by a missed frame showed a "131 deg corner" for one frame and the
+        # car stopped and backed up in the middle of an S-bend
+        off_leg = None if leg is None else \
+            abs(math.cos(leg[1]) * (0.0 - leg[0][0]) - math.sin(leg[1]) * (L - leg[0][1]))
+        self.plan.update(seen_n=self.seen_n, off_leg_cm=None if off_leg is None else round(off_leg * 100, 1))
+        if fit is not None and (self.seen_n < self.CONFIRM_N or off_leg is None or off_leg > self.ON_LEG_M):
+            fit = None
+            if self.fit is None:
+                return
         if fit is not None:
             wait, err, turn = fit
             self.plan.update(wait_cm=round(wait * 100, 1), err_cm=round(err * 100, 1))
-            self.fit = (wait, m.odo.distance, self.side, turn)
-        elif self.fit is not None and self.fit[2] == self.side and m.odo.distance - self.fit[1] < 0.15:
+            pose = m.odo.pose
+            self.fit = {"wait": wait, "dist": m.odo.distance, "side": self.side, "turn": turn,
+                        "anchor": None if leg is None else to_world(np.array([leg[0]]), pose)[0],
+                        "h_leg": None if leg is None else leg[1] + pose[2],
+                        "look": to_world(np.array([look_pt]), pose)[0],
+                        "geo": (to_world(np.array([c["vertex"]]), pose)[0], c["h_in"] + pose[2],
+                                c["h_in"] + c["angle"] + pose[2],
+                                err > self.REV_FIT_M and abs(c["angle"]) >= math.radians(self.REV_ANGLE_DEG))}
+        elif self.fit is not None and self.fit["side"] == self.side:
             # the exit slipped out of view (or the entry is now under the front axle): the last fit, by odometry
-            wait, turn = self.fit[0] - (m.odo.distance - self.fit[1]), self.fit[3]
-            self.plan.update(wait_cm=round(wait * 100, 1))
+            if self._by_odometry(m, cfg, now, lead, boost, v_corner, heading):
+                return
+            self.fit = None
+            return
         else:
             return
         if wait <= lead:
-            self._start_turn(heading, turn, boost, v_corner, now, self.side)
+            self._start_turn(heading, turn, boost, v_corner, now, self.side, self.fit["geo"])
         elif d <= self.HOLD_M:
             # stay ON the first leg until the entry point: a model aiming at the line beyond the corner would start
             # to cut it now. Pure pursuit on the first leg continued straight ahead.
             self.steer_cmd = self._hold_leg(c, L, cfg)
 
-    def _start_turn(self, heading, turn, boost, v_corner, now, side):
-        self.phase, self.turn_from, self.turn_angle, self.turn_t0 = "turn", heading, turn, now
-        self.side, self.fit = side, None
-        self.count += 1
-        self.steer_cmd, self.vector, self.cap = float(side), boost, v_corner
+    WITNESS_N = 2            # [T3] the corner and its exit must be in at least this many accepted detections
+
+    def _witnessed(self, c, cfg=None, k_lock=None):
+        """[T3] Was the corner seen by at least WITNESS_N detections (not only remembered from one)? The line memory
+        keeps a single bad frame (a reflection beside an S-bend, a frame taken while the head moved) for seconds,
+        so "seen in 3 frames in a row" (CONFIRM_N) was satisfied by one kinked frame: in race mode a full-lock
+        manoeuvre then started in the middle of an S-bend and took the car 40 cm off (end-to-end simulator). The
+        map's nodes along the corner and the first cm of its exit must each have been observed WITNESS_N times."""
+        m = self.map
+        if m.empty():
+            return False
+        P = c["P"]
+        i0, i1 = c["i0"], min(c["i1"] + 4, len(P) - 1)
+        Q = to_world(P[i0:i1 + 1], m.odo.pose)
+        d2 = ((Q[:, None, :] - m.P[None, :, :]) ** 2).sum(-1)
+        j = d2.argmin(1)
+        near = np.sqrt(d2[np.arange(len(Q)), j]) < 0.03
+        ok = near & (m.N[j] >= self.WITNESS_N)
+        if not len(ok) or ok.mean() < 0.6:
+            return False
+        if cfg is not None and self.phase is None and not geometry_known(cfg):
+            # a guessed camera geometry fuses successive frames at slightly wrong places: the memory bends (an
+            # S-bend or a 30 cm bend got "corners" and full-lock manoeuvres in the fresh set-up). A new corner
+            # must then be in the current detection itself, same side.
+            last = m.last
+            if last is None or m.now_seen is None or m.now - m.now_seen > 0.3:
+                return False
+            d = find_corner(np.asarray(last["pts"], np.float64) + np.array([0.0, m.shift]), k_lock)
+            return d is not None and d["side"] == c["side"]
+        return True
+
+    PLAN_KEEP_M = 0.60       # [T2] a fitted plan is driven to by odometry for at most this distance ...
+    PLAN_LATE_M = 0.08       # ... and at most this far past its entry point
+
+    def _by_odometry(self, m, cfg, now, lead, boost, v_corner, heading):
+        """[T2] Drive to the last fitted entry by odometry: hold the first leg as remembered, look into the exit,
+        start the turn at the entry. False when there is no usable plan any more."""
+        f = self.fit
+        wait0, dist0, side, turn, anchor, h_leg, look_w = (f["wait"], f["dist"], f["side"], f["turn"], f["anchor"],
+                                                           f["h_leg"], f["look"])
+        rolled = m.odo.distance - dist0
+        left = wait0 - rolled
+        if rolled > self.PLAN_KEEP_M or left < -self.PLAN_LATE_M:
+            return False
+        self.phase, self.side = "approach", side
+        self.plan = dict(self.plan or {}, wait_cm=round(left * 100, 1), by="odometry")
+        if left <= lead:
+            self._start_turn(heading, turn, boost, v_corner, now, side, f["geo"])
+            return True
+        self.cap = v_corner
+        L = m.shift
+        if look_w is not None:
+            self._look(None, L, now, to_frame(np.array([look_w]), m.odo.pose)[0], {"side": side})
+        if anchor is not None:
+            a = to_frame(np.array([anchor]), m.odo.pose)[0]
+            h = h_leg - m.odo.pose[2]
+            self.steer_cmd = self._pursue_line(a, np.array([math.sin(h), math.cos(h)]), L, cfg)
+        return True
 
     @staticmethod
-    def _hold_leg(c, L, cfg):
+    def _leg(c):
+        """The first leg of a corner (pilot frame): (a point on it, its heading), or None."""
         P = c["P"]
         i0 = max(c["i0"] - 2, 1)
         a = P[max(i0 - 6, 0)]
         u = P[i0] - a
-        n = math.hypot(*u)
-        if n < 1e-6:
+        if math.hypot(*u) < 0.02:
+            return None
+        return P[i0].copy(), math.atan2(u[0], u[1])
+
+    def _start_turn(self, heading, turn, boost, v_corner, now, side, geo=None):
+        self.phase, self.turn_from, self.turn_angle, self.turn_t0 = "turn", heading, turn, now
+        self.side, self.fit, self.geo = side, None, geo
+        if geo is not None:                     # (the plan's own angle: the corner, not the fitted arc)
+            self.turn_angle = max(self.turn_angle, side * _wrap(geo[2] - geo[1]))
+        self.sub, self.sub_t0, self.rev_from, self.reversed_m = "fwd", now, None, 0.0
+        self.count += 1
+        self.steer_cmd, self.vector, self.cap = float(side), boost, v_corner
+
+    def _turn(self, ref, cfg, now, dt, L, boost, v_corner, heading):
+        """The turn (see the class docstring): full lock forwards, a small reverse if the corner is too sharp,
+        until the car points along the exit."""
+        m = self.map
+        side = self.side
+        turned = side * (heading - self.turn_from)
+        release = math.radians(self.RELEASE_DEG)
+        rem, aim, err = None, None, None
+        if self.geo is not None:
+            self._refine_exit(now)
+            V, h_in, h_out, may_reverse = self.geo
+            rem = side * _wrap(h_out - heading)
+            u_in, u_out = np.array([math.sin(h_in), math.cos(h_in)]), np.array([math.sin(h_out), math.cos(h_out)])
+            F = to_world(np.array([[0.0, L]]), m.odo.pose)
+            err = float(poly_dist(F, np.array([V - 0.8 * u_in, V, V + 0.8 * u_out]))[0][0])
+            # [T3] 30 cm along the exit beyond where the front axle is on it (from the corner point the aim fell
+            # behind the camera once the car had rolled onto the exit, and the head swung 50 deg the wrong way)
+            t_on = max(float((F[0] - V) @ u_out), 0.0)
+            aim = to_frame(np.array([V + (t_on + 0.30) * u_out]), m.odo.pose)[0]
+        elif ref is not None and len(ref["P"]) >= 6:
+            # (no plan geometry: the line seen beyond the front axle, as before)
+            P = ref["P"][~ref["pred"]] if (~ref["pred"]).sum() >= 6 else ref["P"]
+            front = np.array([0.0, L])
+            ahead = np.nonzero(np.hypot(*(P - front).T) < 0.25)[0]
+            j = int(ahead[-1]) if ahead.size else len(P) - 1
+            t = P[j] - P[max(j - 4, 0)]
+            rem, aim = side * math.atan2(t[0], t[1]), P[j]
+            if turned < 0.5 * self.turn_angle:
+                rem = max(rem, self.turn_angle - turned)
+        if rem is None:
+            rem = self.turn_angle - turned
+        self.plan = dict(self.plan or {}, turned=round(math.degrees(turned)), left=round(math.degrees(rem)),
+                         sub=self.sub, err_now_cm=None if err is None else round(err * 100, 1),
+                         reversed_cm=round(self.reversed_m * 100, 1))
+        if aim is not None:
+            self._look(ref, L, now, aim, {"side": side}, turning=True)
+        budget = min(float(cfg["recover_reverse_cm"]) / 100.0, self.REV_MAX_M) - self.reversed_m
+        t_sub = now - self.sub_t0
+        min_drive = float(cfg["min_drive"])
+        if self.sub == "exit":
+            # [T2] the rotation is done: on along the planned exit leg until the camera has the line again (the
+            # map ahead was laid while the car pivoted, on dead reckoning, and may still curve)
+            fresh = m.stats["accepted"] + m.stats["relocks"] - self.exit_acc
+            if fresh >= self.EXIT_FRAMES or m.odo.distance - self.exit_from >= self.EXIT_MAX_M or self.geo is None:
+                self.phase, self.sub = None, None
+                self.done_at = m.odo.distance
+                return
+            V, h_in, h_out = self.geo[:3]
+            a = to_frame(np.array([V]), m.odo.pose)[0]
+            h = h_out - m.odo.pose[2]
+            self.steer_cmd, self.cap = self._pursue_line(a, np.array([math.sin(h), math.cos(h)]), L, cfg), v_corner
+            return
+        if self.sub == "fwd":
+            if rem <= release or turned >= self.turn_angle + math.radians(35.0) or now - self.turn_t0 > self.MAX_TURN_S:
+                m.relax()
+                self.sub, self.exit_from = "exit", m.odo.distance
+                self.exit_acc = m.stats["accepted"] + m.stats["relocks"]
+                self.steer_cmd, self.cap = float(side) * 0.5, v_corner
+                return
+            if err is not None and may_reverse and err > self.REV_ERR_M and rem > math.radians(self.REV_MIN_DEG) \
+                    and budget > 0.03:
+                self.sub, self.sub_t0 = "stop", now
+            else:
+                self.steer_cmd, self.vector, self.cap = float(side), boost, v_corner
+                return
+        if self.sub == "stop":
+            # stand still, steering the other way already
+            self.steer_cmd, self.speed_cmd, self.cap = -float(side), 0.0, 0.0
+            if abs(m.odo.v_now) < 0.02 and now - self.sub_t0 >= 0.3:
+                self.sub, self.sub_t0 = "beep", now
+                self.events.append(("reverse", f"Sharp corner: backing up a little (at most {budget * 100:.0f} cm) "
+                                               f"to turn.", "warn", "reverse_beep"))
+            return
+        if self.sub == "beep":
+            self.steer_cmd, self.speed_cmd, self.cap = -float(side), 0.0, 0.0
+            if t_sub >= self.BEEP_S:
+                self.sub, self.sub_t0, self.rev_from = "back", now, m.odo.distance
+            return
+        if self.sub == "back":
+            done = m.odo.distance - self.rev_from
+            v_min = max(min_drive / 100.0 * float(cfg["car_speed_mps"]), 0.02)
+            # (the time limit holds the distance even when the odometry does not see the car move backwards)
+            if done >= budget - 0.01 or rem <= math.radians(15.0) or t_sub > 0.9 * budget / v_min + 0.3:
+                self.reversed_m += done
+                self.sub, self.sub_t0 = "fwd", now
+                self.steer_cmd, self.speed_cmd, self.cap = float(side), 0.0, 0.0
+                return
+            self.steer_cmd, self.vector, self.speed_cmd, self.cap = -float(side), boost, -min_drive, 0.0
+
+    EXIT_FROM_M, EXIT_TO_M = 0.06, 0.40   # [T3] the exit leg measured on the map this far beyond the corner point
+
+    def _refine_exit(self, now):
+        """[T3] The exit's heading measured on the route memory while turning. The plan's exit heading comes from
+        the approach, when the exit was a short piece at the side of the picture (or seen with the head turning):
+        on the 90 deg zigzag it read 68 deg, the turn stopped at 57 deg and the car drove the planned exit 30 deg off
+        the tape, the head looking along that wrong exit (end-to-end simulator). During the turn the head looks into
+        the exit and the camera sees it well: nodes seen in 2+ frames 6-40 cm beyond the corner point give its
+        direction (a line fit), which replaces the plan's when it agrees with the corner's side."""
+        m = self.map
+        if m.empty() or self.geo is None:
+            return
+        V, h_in, h_out, may_reverse = self.geo
+        d = m.P - V
+        r = np.hypot(d[:, 0], d[:, 1])
+        sel = (r > self.EXIT_FROM_M) & (r < self.EXIT_TO_M) & (m.N >= 2)
+        # (on the exit's side of the corner point: within 50 deg of the planned exit direction - not the first leg,
+        # which lies behind the corner point, nor the next leg of a zigzag)
+        u_out = np.array([math.sin(h_out), math.cos(h_out)])
+        sel &= (d @ u_out) > np.cos(math.radians(50.0)) * np.maximum(r, 1e-6)
+        if int(sel.sum()) < 4:
+            return
+        Q = m.P[sel]
+        c = Q.mean(0)
+        _, _, vt = np.linalg.svd(Q - c, full_matrices=False)
+        u = vt[0]
+        if float(u @ (c - V)) < 0:
+            u = -u
+        if float(np.ptp((Q - c) @ u)) < 0.08:
+            return
+        h = math.atan2(u[0], u[1])
+        # the exit as the camera sees it NOW (the far half of the last accepted detection, its direction relative
+        # to the car at that moment): independent of the heading the dead reckoning accumulated while pivoting
+        # (4 deg off after 50 deg of torque-vectored turn; the memory laid meanwhile is rotated by as much, and the
+        # turn ended at 101 deg on a 90 deg corner)
+        last = m.last
+        if last is not None and m.now_seen is not None and now - m.now_seen < 0.3 and len(last["pts"]) >= 4:
+            D = np.asarray(last["pts"], np.float64)
+            s_d = arc(D)
+            far = D[s_d >= 0.5 * s_d[-1]]
+            if s_d[-1] >= 0.08 and len(far) >= 3:
+                cf = far.mean(0)
+                _, _, vd = np.linalg.svd(far - cf, full_matrices=False)
+                ud = vd[0] if float(vd[0] @ (far[-1] - far[0])) >= 0 else -vd[0]
+                h_det = math.atan2(ud[0], ud[1]) + float(m.odo.pose_at(last["ts"])[2])
+                if abs(_wrap(h_det - h)) < math.radians(30.0):
+                    h = h_det
+        turn = _wrap(h - h_in)
+        if turn * self.side < math.radians(35.0) or abs(turn) > math.radians(170.0):
+            return
+        if abs(_wrap(h - h_out)) > math.radians(3.0):
+            self.geo = (V, h_in, h, may_reverse)
+            self.turn_angle = max(self.turn_angle, abs(turn))
+            if self.plan is not None:
+                self.plan["exit_deg"] = round(math.degrees(turn))
+
+    @classmethod
+    def _hold_leg(cls, c, L, cfg):
+        leg = cls._leg(c)
+        if leg is None:
             return 0.0
-        u = u / n
+        return cls._pursue_line(leg[0], np.array([math.sin(leg[1]), math.cos(leg[1])]), L, cfg)
+
+    @staticmethod
+    def _pursue_line(a, u, L, cfg):
+        """Pure pursuit (from the rear wheels, the frame's origin) on the straight line a + t u (pilot frame)."""
         look = L + 0.10
         # the point of the straight line (a + t u) at distance `look` from the rear wheels (the frame's origin)
         b = float(a @ u)
@@ -1141,10 +1448,14 @@ class Corner:
         end = c["P"][min(c["i1"] + 4, len(c["P"]) - 1)]
         return bool(np.hypot(*(seen - end).T).min() < 0.03)
 
-    def _look(self, ref, L, now, point, c=None):
+    def _look(self, ref, L, now, point, c=None, turning=False):
         x, z = float(point[0]), float(point[1]) - L
         yaw = math.degrees(math.atan2(x, max(z, 0.05)))
-        if c is not None and abs(yaw) < 15.0:
+        if turning:
+            # [T3] while the car turns, its own rotation sweeps the camera into the exit: the head never looks to
+            # the other side, and comes back to the front as the exit comes ahead
+            yaw = c["side"] * clamp(c["side"] * yaw, 0.0, 45.0)
+        elif c is not None and abs(yaw) < 15.0:
             yaw = math.copysign(15.0, c["side"])
         self.head = {"yaw_deg": clamp(yaw, -45.0, 45.0), "pitch_add": 6.0, "reason": "sharp corner: looking into the exit",
                      "until": now + 0.3, "priority": PRIO_CORNER}
@@ -1164,14 +1475,21 @@ class Corner:
                     pass
         out.steer = steer
         out.vector = self.vector
+        if self.speed_cmd is not None:
+            out.speed = self.speed_cmd          # [T2] stopped / backing up in the manoeuvre
         if out.plan is not None and self.phase == "turn":
-            out.plan["limit"] = "sharp corner: full lock"
+            out.plan["limit"] = "sharp corner: " + {"back": "backing up", "stop": "stopping",
+                                                    "beep": "about to back up"}.get(self.sub, "full lock")
         return out
 
     def snapshot(self):
         if self.phase is None:
             return None
         return dict(self.plan or {}, phase=self.phase, side=self.side)
+
+
+def _wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
 
 
 # =====================================================================================================================
@@ -1183,15 +1501,18 @@ class Tracking:
         self.hyp = Hypotheses(linemap)
         self.recovery = Recovery(linemap)
         self.corner = Corner(linemap)
+        self.head = HeadPlanner()
         self.reset()
 
     def reset(self):
         self.hyp.reset()
         self.recovery.reset()
         self.corner.reset()
+        self.head.reset()
         self.corner.done_at, self.corner.count = None, 0
         self.head_request = None
         self.mem_t, self.look_on, self.look_yaw, self.look = 0.0, False, 0.0, None
+        self.look_t = -1e9
         self.sat = 0.0                  # 0..1: the model has been holding full steering lock
         self.cap = None                 # (m/s, reason): this layer's speed limit for the next plan
         self.blur_f = 0.0
@@ -1205,12 +1526,17 @@ class Tracking:
         self.mode = "normal"
         self.v_top = 0.0
         self.line_pitch = None
+        self.endcheck = self.end_at = self.end_head = None
+        # [T3] measured perception rate / delay, and the confirmed line seen ahead
+        self.frame_dt, self.res_age = 0.10, 0.08
+        self._clk_fid = self._clk_ts = None
+        self._vis_mark, self._vis_at, self.vis_m = None, (0.0, 0.0), None
 
     # -- events ---------------------------------------------------------------------------------------------------
     def pop_events(self):
         """[(kind, text, level, sound or None)] since the last call (core turns them into console events + sounds)."""
-        ev = self._events + self.hyp.events + self.recovery.events
-        self._events, self.hyp.events, self.recovery.events = [], [], []
+        ev = self._events + self.hyp.events + self.recovery.events + self.corner.events
+        self._events, self.hyp.events, self.recovery.events, self.corner.events = [], [], [], []
         return ev
 
     # -- before the model ---------------------------------------------------------------------------------------
@@ -1263,8 +1589,90 @@ class Tracking:
             caps.append((self.corner.cap, "sharp corner"))
         if self.recovery.cap is not None:
             caps.append((self.recovery.cap, "rejoining the line"))
+        vis = self._visibility_cap(res, cfg, prof)
+        if vis is not None:
+            caps.append(vis)
         self.cap = min(caps) if caps else None
         return self.cap
+
+    # -- [T3] speed from what the camera actually sees ------------------------------------------------------------
+    CAM_DELAY_S = 0.05       # exposure + transfer before a frame is stamped (it is stamped on arrival)
+    VIS_MARGIN_M = 0.04      # stop this far before the end of the confirmed line
+    VIS_GAP_M = 0.20         # a gap of the confirmed line (a hole, a crease the detector missed) up to this is bridged
+
+    def _frame_clock(self, res, now):
+        """Measured perception rate and age of the results (the frames themselves, not a constant): the Pi may run
+        at 6-15 frames per second depending on the load. Returns (frame period s, age of a result s)."""
+        if res is not None and res.frame_id != self._clk_fid and res.ts is not None:
+            if self._clk_ts is not None and 0.0 < res.ts - self._clk_ts < 1.0:
+                self.frame_dt += 0.2 * (res.ts - self._clk_ts - self.frame_dt)
+            age = now - float(res.ts)
+            if 0.0 <= age < 1.0:
+                self.res_age += 0.2 * (age - self.res_age)
+            self._clk_fid, self._clk_ts = res.frame_id, float(res.ts)
+        return self.frame_dt, self.res_age
+
+    def seen_ahead_m(self, cfg):
+        """[T3] Length (m) of CONFIRMED line ahead of the front axle that the camera sees: the last accepted
+        detection (where the line is now, by odometry), from the front axle along it to its last point that the
+        route memory has seen in at least two frames (a single frame may be a reflection; gaps up to VIS_GAP_M
+        bridged). The memory beyond the picture does not count: the car must still be able to stop if it is wrong.
+        It shrinks with the distance driven since that detection."""
+        m = self.map
+        last = m.last
+        if m.empty() or last is None or last.get("pts") is None or len(last["pts"]) < 2:
+            return 0.0
+        key = (last.get("frame_id"), m.stats["accepted"] + m.stats["relocks"] + m.stats["stubs"])
+        if key != self._vis_mark:
+            pose_then = m.odo.pose_at(last["ts"])
+            D = np.asarray(last["pts"], np.float64) + np.array([0.0, m.shift])
+            Dw = to_world(D, pose_then)
+            d2 = ((Dw[:, None, :] - m.P[None, :, :]) ** 2).sum(-1)
+            j = d2.argmin(1)
+            conf = (np.sqrt(d2[np.arange(len(Dw)), j]) < 0.03) & (m.N[j] >= 2)
+            Dc = to_frame(Dw, m.odo.pose)
+            seg = np.r_[0.0, np.hypot(*np.diff(Dc, axis=0).T)]
+            reach, length, gap = 0.0, 0.0, 0.0
+            for k in range(len(Dc)):
+                if k:
+                    if conf[k]:
+                        length += seg[k] + gap
+                        gap = 0.0
+                    else:
+                        gap += seg[k]
+                        if gap > self.VIS_GAP_M:
+                            break
+                if conf[k]:
+                    reach = length
+            # (from the front axle to where the detection starts: the blind zone, seen on the way there)
+            start = max(float(Dc[0, 1]) - m.shift, 0.0) if conf[:3].any() else 0.0
+            self._vis_mark, self._vis_at = key, (start + reach, m.odo.distance)
+        best, d0 = self._vis_at
+        return max(best - (m.odo.distance - d0), 0.0)
+
+    def _visibility_cap(self, res, cfg, prof):
+        """[T3] (round 5b) The speed at which the car can still stop within the confirmed line it sees, given the
+        measured perception rate and delay: v t_react + v^2 / (2 brake) <= seen - margin, t_react = result age +
+        one frame period (the next look) + the camera's own delay + a control tick. Every mode, race included.
+        Race S-bends at 0.38 m/s, 10 fps: the second bend left the picture by its side (3-10 cm of tape seen) and the
+        car drove on at full speed, 82 cm off; at 6 fps the same view allows less. Not during the corner manoeuvre,
+        the lost-line recovery or the end check (they creep at their own speed)."""
+        now = self.map.now
+        T, age = self._frame_clock(res, now)
+        self.vis_m = None
+        if not cfg["vis_speed"] or self.recovery.active or self.endcheck is not None or self.corner.phase == "turn" \
+                or self.map.empty() or self.map.now_seen is None:
+            return None
+        seen = self.seen_ahead_m(cfg)
+        self.vis_m = seen
+        t_r = age + T + self.CAM_DELAY_S + 0.02
+        a = max(prof.brake, 0.1)
+        room = max(seen - self.VIS_MARGIN_M, 0.0)
+        v = -a * t_r + math.sqrt((a * t_r) ** 2 + 2.0 * a * room)
+        v_creep = float(cfg["min_drive"]) / 100.0 * float(cfg["car_speed_mps"])
+        if self.corner.phase == "approach":
+            v = max(v, v_creep)       # (the approach brakes and creeps by its own plan)
+        return v, "line seen ahead"
 
     # -- after the model ----------------------------------------------------------------------------------------
     def post(self, pilot, out, res, cfg, prof, now, dt):
@@ -1280,9 +1688,64 @@ class Tracking:
         self._t_pre = 0.0
         return out
 
+    END_LOOK = ((-35.0, 8.0), (35.0, 8.0), (-55.0, 4.0), (55.0, 4.0))   # [T2] (yaw, pitch_add) before an end
+    END_LOOK_S = 0.6         # [T2] per head position
+    END_AGAIN_M = 0.15       # [T2] the end is checked once per place
+
+    def _end_check(self, pilot, out, cfg, prof, now, dt):
+        """[T2] (round 5b, end-to-end simulator) "The line ends here" is checked before the car stops for good:
+        standing still, the head looks left and right of the end. The tracer reads the vertex of a 120 deg corner
+        as the end of the tape when the exit leg leaves the picture (false "end of the line" on the zigzags). If
+        the route memory then grows beyond the end (the exit leg seen and accepted, hypotheses), the car drives on;
+        otherwise the end is confirmed. Returns the output to use, or None when the end is confirmed."""
+        m = self.map
+        if not cfg["recover_head"] or cfg["vision_mode"] == "simple" or m.empty() \
+                or getattr(pilot, "v_limit", None) is not None:
+            return None             # (an obstacle ahead: core decides whether it hides the line)
+        ec = self.endcheck
+        if ec is None:
+            if self.end_at is not None and abs(m.odo.distance - self.end_at) < self.END_AGAIN_M:
+                return None
+            P = to_frame(m.P, m.odo.pose)
+            ec = self.endcheck = {"t0": now, "z_end": float(P[:, 1].max()), "n": len(m.P)}
+            self.end_at = m.odo.distance
+            self._events.append(("end_check", "The line seems to end: looking around before stopping.", "info", None))
+        k = int((now - ec["t0"]) / self.END_LOOK_S)
+        # (a smooth stop meanwhile: jerk-limited in guide mode, else at twice the planned braking)
+        if prof.jerk > 0.0:
+            v_pct = self._smooth(0.0, cfg, prof, dt)
+        else:
+            v_pct = max(self.last_pct - 2.0 * prof.decel / float(cfg["car_speed_mps"]) * 100.0 * dt, 0.0)
+            self.v_cmd, self.a_cmd = v_pct / 100.0 * float(cfg["car_speed_mps"]), 0.0
+        self.last_pct = v_pct
+        P = to_frame(m.P, m.odo.pose)
+        beyond = (P[:, 1] > ec["z_end"] + 0.08) & (m.N >= 2) if len(P) else np.zeros(0, bool)
+        if int(beyond.sum()) >= 3 and m.recent(0.5):
+            self.endcheck = None
+            m.end_frames = 0
+            self._events.append(("route", "The line goes on (a corner, not the end): driving on.", "info", None))
+            return AutoOutput(self.applied_steer, v_pct, "search", plan=dict(out.plan or {}, limit="line goes on"))
+        if k >= len(self.END_LOOK):
+            self.endcheck = None
+            return AutoOutput(0.0, 0.0, "end", stop=True)
+        yaw, pitch = self.END_LOOK[k]
+        self.end_head = {"yaw_deg": yaw, "pitch_add": pitch, "reason": "end of the line? looking around",
+                         "until": now + 0.3, "priority": PRIO_RECOVER}
+        return AutoOutput(self.applied_steer, v_pct, "search",
+                          plan=dict(out.plan or {}, limit="end of the line? looking"))
+
     def _post(self, pilot, out, res, cfg, prof, now, dt):
         vmax = float(cfg["car_speed_mps"])
         pilot._applied_steer = self.applied_steer
+        self.end_head = None
+        if (out.stop and out.state == "end") or self.endcheck is not None:
+            # (once started the check holds the car until it decides: turning the head changes what the model sees)
+            chk = self._end_check(pilot, out, cfg, prof, now, dt)
+            if chk is not None:
+                if chk.stop:
+                    self.last_pct, self.v_cmd, self.a_cmd = 0.0, 0.0, 0.0
+                self._head_request(cfg, now)
+                return chk
         lost = out.state == "search" or (out.stop and out.state == "lost")
         turning = False
         planned = self.corner.phase == "turn" or (self.corner.phase == "approach" and self._entry_close())
@@ -1315,7 +1778,10 @@ class Tracking:
         if following and self.sat > 0.0 and abs(out.steer) > 0.5:
             out.vector = max(out.vector, self.sat * float(cfg["corner_vector"]))
         # guide mode: jerk-limited speed (smooth starts and stops for the person who follows)
-        if prof.jerk > 0.0 and following:
+        if self.corner.speed_cmd is not None:
+            # [T2] the corner manoeuvre stands still / backs up: its own (creeping) speed, no smoothing
+            self.v_cmd, self.a_cmd = 0.0, 0.0
+        elif prof.jerk > 0.0 and following:
             out.speed = self._smooth(out.speed, cfg, prof, dt)
         else:
             if following and self.last_pct > 0.0 and out.speed > 0.0:
@@ -1333,15 +1799,17 @@ class Tracking:
             out.plan["track"] = self.snapshot(now)
         return out
 
-    BLIND_ENTRY_M = 0.12     # at most this far driven on memory alone to reach a fitted corner entry
+    BLIND_ENTRY_M = 0.25     # at most this far driven on memory alone to reach a fitted corner entry ([T2]: was 0.12;
+    #                          the plan is held in the odometry frame now, and with the head looking into the exit the
+    #                          first leg leaves the picture ~20 cm before a 120 deg corner)
 
     def _entry_close(self):
         """A corner entry was fitted on the map (the exit was seen) and is at most BLIND_ENTRY_M ahead."""
         fit = self.corner.fit
         if fit is None:
             return False
-        rolled = self.map.odo.distance - fit[1]
-        return rolled < 0.15 and fit[0] - rolled <= self.BLIND_ENTRY_M
+        rolled = self.map.odo.distance - fit["dist"]
+        return rolled < Corner.PLAN_KEEP_M and fit["wait"] - rolled <= self.BLIND_ENTRY_M
 
     def _outside(self, steer, now, prof):
         """How far (m) the front axle runs on the OUTSIDE of the bend it is steering into (0 when on or inside the
@@ -1392,34 +1860,53 @@ class Tracking:
         if state not in ("follow", "memory") or not (leaving or self.look_on):
             self.look_on = False
             return
-        exp = self.map.expected_line(now, prof.predict_m, prof.forget_s)
-        aim = next((p for p in exp if math.hypot(*p) >= 0.30 and p[1] > 0.0), exp[-1] if exp else None)
+        # [T2] (round 5b, end-to-end simulator) the line SEEN or remembered, in the camera frame: after a corner the
+        # map's prediction still bends on with the corner's curvature, and the head kept looking along it, sideways:
+        # the real exit leg then ran out by the side of the picture ("short" pieces, so "leaving" stayed true) and
+        # a window reflection or the cut-off tape was taken for the end of the line, and before the next corner of
+        # a zigzag the head looked the wrong way. The head now aims at the line seen / remembered (30 cm ahead, or
+        # its far end), never at the prediction, so it comes back as soon as the route seen is ahead again.
+        ref = m.ahead(now, prof, predict=False)
+        seen = (ref["P"] - np.array([0.0, m.shift])) if ref is not None else np.zeros((0, 2))
+        seen = seen[seen[:, 1] > 0.0]
+        far = [p for p in seen if math.hypot(*p) >= 0.30]
+        aim = far[0] if far else (seen[-1] if len(seen) and math.hypot(*seen[-1]) >= 0.15 else None)
         if aim is None:
             self.look_on = False
             return
         bearing = math.degrees(math.atan2(aim[0], max(aim[1], 0.03)))
+        started = False
         if not self.look_on:
-            self.look_on = abs(bearing) >= 12.0
+            self.look_on = started = abs(bearing) >= 12.0
             self.look_yaw = self.look_yaw if self.look_on else 0.0
         elif abs(bearing) < 8.0 and state == "follow":
             self.look_on = False
         if self.look_on:
+            # [T2] saccades, not a slow continuous turn: a frame taken while the head moves has an uncertain pose
+            # (servo lag, see pose_spread_deg), so the head jumps to a new direction only when it is SACCADE_DEG
+            # off, and holds each direction SACCADE_HOLD_S: most frames are taken with a still head
             yaw = clamp(0.8 * bearing, -45.0, 45.0)
-            self.look_yaw += clamp(yaw - self.look_yaw, -150.0 * dt, 150.0 * dt)
+            if started or (abs(yaw - self.look_yaw) >= self.SACCADE_DEG and now - self.look_t >= self.SACCADE_HOLD_S):
+                self.look_yaw, self.look_t = yaw, now
             self.look = {"yaw_deg": self.look_yaw, "pitch_add": None, "reason": "line out of view: looking along the route",
                          "until": now + 0.3, "priority": PRIO_AMBIGUOUS}
+
+    SACCADE_DEG = 12.0       # [T2] the route look moves the head in steps of at least this ...
+    SACCADE_HOLD_S = 0.5     # ... and holds each direction at least this long
 
     def _head_request(self, cfg, now):
         """One request at most: lost-line recovery > sharp corner > the line out of view / an undecided hypothesis."""
         req = None
         if cfg["recover_head"]:
-            req = self.recovery.head or self.corner.head or self.look
+            req = self.end_head or self.recovery.head or self.corner.head or self.look
             if req is None and self.hyp.ambiguity > 0.25 and self.hyp.aim is not None and not self.map.empty():
                 x, z = to_frame(np.asarray(self.hyp.aim).reshape(1, 2), self.map.odo.pose)[0]
                 z -= self.map.shift
                 if z > 0.10:
                     req = {"yaw_deg": clamp(math.degrees(math.atan2(x, z)) * 0.6, -35.0, 35.0), "pitch_add": None,
                            "reason": "two possible lines: looking", "until": now + 0.3, "priority": PRIO_AMBIGUOUS}
+        if cfg["head_timing"]:
+            req = self.head.plan(req, cfg, now, self.map, self.frame_dt, self._clk_ts)
         if req is None:
             self.head_request = None
             return
@@ -1440,7 +1927,9 @@ class Tracking:
                "rivals": len(self.hyp.hyps), "amb": round(self.hyp.ambiguity, 2), "used": self.hyp.used,
                "corner": cor.phase, "vector": round(float(vector or 0.0), 2), "blur": round(self.blur_f, 2),
                "head_yaw": None if hr is None else hr["yaw_deg"], "head_why": None if hr is None else hr["reason"],
-               "cpu_ms": round(self.cpu_ms, 2)}
+               "cpu_ms": round(self.cpu_ms, 2),
+               "fps": round(1.0 / max(self.frame_dt, 1e-3), 1),
+               "vis_cm": None if self.vis_m is None else round(self.vis_m * 100, 1)}
         if rec.phase is not None:
             row.update(recovery=rec.phase, side=rec.side, reversed_cm=round(rec.reversed_m * 100, 1))
         return row
@@ -1453,8 +1942,155 @@ class Tracking:
                "recovery": self.recovery.snapshot(now), "corner": self.corner.snapshot(),
                "hyp": self.hyp.snapshot(), "blur": round(self.blur_f, 2),
                "head": None if hr is None else {"yaw": hr["yaw_deg"], "pitch": hr["pitch_deg"], "why": hr["reason"]},
-               "cpu_ms": round(self.cpu_ms, 2)}
+               "cpu_ms": round(self.cpu_ms, 2), "fps": round(1.0 / max(self.frame_dt, 1e-3), 1),
+               "seen_cm": None if self.vis_m is None else round(self.vis_m * 100, 1)}
         return out
+
+
+LAG_KNOWN_S, LAG_GUESSED_S = 0.03, 0.07   # [T2] uncertainty of cam_servo_lag_s: measured / default
+HEAD_SLEW_DEG_S = 240.0                    # [T3] the head servos' slew limit in core (core.CAM_SLEW_DEG_S)
+
+
+def geometry_known(cfg):
+    """[T3] The camera geometry was measured by the calibration (not the defaults' guess)."""
+    try:
+        return bool(cfg["cam_calibrated"]) and int(cfg["cam_calib_quality"]) > 0
+    except (KeyError, TypeError, ValueError):
+        return True
+
+
+def lag_of(cfg):
+    """[T3] (servo + camera delay in s, how well it is known in s): cam_servo_lag_s and its uncertainty."""
+    try:
+        lag = float(cfg["cam_servo_lag_s"])
+        from .calibration import BIT
+        known = bool(int(cfg["cam_calib_done"]) & BIT["lag"])
+    except (KeyError, TypeError, ValueError, ImportError):
+        lag, known = 0.13, False
+    return lag, (LAG_KNOWN_S if known else LAG_GUESSED_S)
+
+
+class HeadPlanner:
+    """[T3] Lag-aware head control (round 5b). Every head request of the tracking layer (look into a corner's exit,
+    along the route, at a rival line, around an end, the lost-line search) goes through here before it reaches the
+    servos. Why: between a head command and the picture there are ~0.15 s (servo ~0.08 s + camera ~0.05 s +
+    exposure), known to +-0.03 s once measured (+-0.07 s guessed). A frame taken while the head moves is measured
+    with an uncertain angle (pose_spread_deg): it is down-weighted or left out of the line memory, so a head that
+    swings continuously in a corner leaves the car blind exactly when it needs to see.
+
+    1. AHEAD OF TIME: the head reaches a command `lag` later; by then the car has turned by (yaw rate x lag): the
+       command is the direction wanted at that moment (the car's own rotation does part of the work).
+    2. BETWEEN FRAMES, STILL WHILE THEY ARE TAKEN: frames come every T (measured); the head angle a frame sees is
+       the one commanded `lag` before its time stamp. A move starts just after the instant the last frame "saw"
+       (+ the lag uncertainty u). A change that fits before the next frame looks ((T - 2u) x the servo slew: ~5 deg
+       at 10 fps with a measured lag, ~25 deg at 6 fps) is made at once and costs no frame; a bigger one is ONE
+       saccade (the fewest frames lost), and saccades are at least SACCADE_HOLD_S apart so that the frames
+       between them are taken with a still head. Changes smaller than MIN_DEG are not made.
+    3. A car standing still moves the head at once (a moved frame costs nothing then: lost-line search, end check);
+       the return to the line view after a request goes through the same steps.
+    The frames are still weighted by pose certainty (linemap SPREAD_OK_DEG / SPREAD_SKIP_DEG)."""
+    MIN_DEG = 3.0            # smaller changes are not worth a moved frame
+    SACCADE_HOLD_S = 0.25    # at least this between two saccades (and at least 2 frame periods)
+    TICK_S = 0.02            # the control tick: a command takes effect at the next one
+    EDGE_S = 0.01            # moves start a little after the last frame's window (the history ramps between ticks)
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.yaw, self.pitch_add, self.active = 0.0, None, False
+        self.last_s = None               # the frame instant after which the last move was made
+        self.t_saccade = -1e9
+        self._h = []                     # (t, heading) of the last ~0.25 s: the car's yaw rate
+        self.moves = 0
+
+    def _yaw_rate(self, m, now):
+        th = float(m.odo.pose[2])
+        self._h.append((now, th))
+        while len(self._h) > 2 and now - self._h[0][0] > 0.25:
+            self._h.pop(0)
+        t0, th0 = self._h[0]
+        return (th - th0) / (now - t0) if now - t0 > 0.05 else 0.0
+
+    def plan(self, req, cfg, now, m, T, ts_last):
+        """The request to send now (same keys), or None when the head may go back to the line view."""
+        rate = self._yaw_rate(m, now)
+        moving = abs(m.odo.v_now) > 0.02
+        lag, u = lag_of(cfg)
+        if req is None:
+            if not self.active:
+                return None
+            if abs(self.yaw) < self.MIN_DEG or not moving:
+                self.active, self.yaw, self.pitch_add = False, 0.0, None
+                return None
+            req = {"yaw_deg": 0.0, "pitch_add": None, "reason": "back to the line view", "until": now + 0.3,
+                   "priority": PRIO_AMBIGUOUS, "car_frame": True}
+        want = float(req["yaw_deg"])
+        if moving and req.get("priority", 0) < PRIO_RECOVER and not req.get("car_frame"):
+            # (+ = right: a car turning right brings a target on its right towards its front by itself)
+            want -= math.degrees(rate * lag)
+        want = clamp(want, -60.0, 60.0)
+        p_want = req.get("pitch_add")
+        changed_pitch = (p_want is None) != (self.pitch_add is None) or \
+            (p_want is not None and abs(float(p_want) - float(self.pitch_add)) >= self.MIN_DEG)
+        if not self.active or not moving:
+            self.yaw, self.pitch_add, self.active = want, p_want, True
+        elif abs(want - self.yaw) >= self.MIN_DEG or changed_pitch:
+            step = self._window(now, T, ts_last, lag, u, abs(want - self.yaw))
+            if step > 0.0:
+                self.yaw += clamp(want - self.yaw, -step, step)
+                if changed_pitch:
+                    self.pitch_add = p_want
+                self.moves += 1
+        out = dict(req)
+        out["yaw_deg"], out["pitch_add"] = self.yaw, self.pitch_add
+        return out
+
+    def _window(self, now, T, ts_last, lag, u, need):
+        """How far (deg) the head may move now (0: wait). `need`: the change wanted (deg)."""
+        if ts_last is None or not (0.02 < T < 1.0):
+            return need                   # no frames to protect (yet)
+        # the head instant each frame sees: ts_k - lag, ts_k = ts_last + k T; the last one before now - u
+        e = self.EDGE_S
+        s_prev = ts_last - lag + math.floor((now - u - e - (ts_last - lag)) / T) * T
+        if self.last_s is not None and abs(s_prev - self.last_s) < 0.5 * T:
+            return 0.0                    # one move per frame period
+        if now > s_prev + u + e + self.TICK_S + 1e-6:
+            return 0.0                    # moves start right after a frame has looked
+        clean = max(s_prev + T - u - now - self.TICK_S, 0.0) * HEAD_SLEW_DEG_S
+        need = max(need, 1e-3)
+        if need <= clean:
+            self.last_s = s_prev
+            return need
+        if now - self.t_saccade >= max(self.SACCADE_HOLD_S, 2.0 * T):
+            self.last_s, self.t_saccade = s_prev, now
+            return need                   # one saccade
+        if clean >= self.MIN_DEG:
+            self.last_s = s_prev
+            return clean
+        return 0.0
+
+
+
+def pose_spread_deg(servo_hist, cfg, ts):
+    """[T2] How uncertain the camera's yaw / pitch was when a frame was taken at `ts` (degrees): the spread of the
+    head angles over [ts - lag - u, ts - lag + u], u = how well the servo + camera delay `cam_servo_lag_s` is
+    known (measured by the calibration's "Servo lag" step, or the default guess). Still head: 0, whatever the lag.
+
+    Why (round 5b, end-to-end simulator): with the default lag 0.08 s against a real chain of ~0.13 s, every frame
+    taken while the tracking turned the head in a corner was measured with the wrong angle (7 deg at 150 deg/s) and
+    the 30 cm bend went 48 cm off. Such frames are now down-weighted or left out of the line memory (linemap)."""
+    if servo_hist is None or ts is None:
+        return 0.0
+    lag, u = lag_of(cfg)
+    pts = [servo_hist.at(ts - lag + d) for d in (-u, -0.5 * u, 0.0, 0.5 * u, u)]
+    pts = [p for p in pts if p is not None]
+    if len(pts) < 2:
+        return 0.0
+    pans, tilts = [p[0] for p in pts], [p[1] for p in pts]
+    gp = abs(float(cfg["cam_pan_gain"])) or 1.0
+    gt = abs(float(cfg["cam_tilt_gain"])) or 1.0
+    return max((max(pans) - min(pans)) * gp, (max(tilts) - min(tilts)) * gt)
 
 
 def attach(linemap):

@@ -100,6 +100,14 @@ PARAMS = [
           hint="A bright band that lives only in the upper part of the floor, not connected to the car's end of the picture, is usually a wall or a reflection. It is not followed (it is passed to the tracking as an alternative), unless it continues the line of the last frames."),
     Param("tape_ground_motion", True, "Vision", "Tape detector: check that the line moves like the floor", kind="bool",
           hint="While the car moves, a real line slides through the picture exactly as the floor does; the reflection of a window or a lamp hardly moves. Candidates that stay put are rejected. Needs the car's speed (camera speed measurement, else wheel power x 'Car speed at 100%')."),
+    Param("tape_floor_jump", 0, "Vision", "Tape detector: reflection-proof floor level (grey levels, 0 = off)",
+          0, 80, 1, "int",
+          hint="Round 5b: the floor brightness is estimated in blocks of the picture. A block more than this many grey levels brighter than a neighbouring block is covered by a reflection (a window, a lamp): it takes its neighbour's floor level. Without it, a tape running between two window reflections was no longer 'brighter than the floor' and was lost (35 fixes that case in the simulator and on the real recordings: centre error 1.9 -> 1.6 cm, fewer jumps). 0 = as before = the default for now: with the driving of round 5b the simulator's holes track then turns off the line - try 35 with the integrator."),
+    Param("vodo_floor_patch", False, "Speed", "Camera speed: bigger floor patch, tape and reflections masked",
+          kind="bool",
+          hint="Round 5b [P3]: the camera speed measurement read ~0 m/s at 0.3 m/s in the simulator (its 6 x 9 cm floor patch moved by a third between two frames at 10 fps, and the edges of a curved tape or of a window reflection - which do not move - won the match). On: the patch uses the lower 3/4 of the picture and fades out what is clearly brighter than the floor. Simulator: median error 7 mm/s instead of mostly 0. Off by default: the driving was tuned with the old measurement (the end-to-end runs change); try it with the integrator."),
+    Param("vision_fast", True, "Vision", "Fast perception (only the floor, search around the line)", kind="bool",
+          hint="Round 5b: the tape detector processes only the rows below the floor limit; while the line is followed without doubt it analyses only the bright blobs near it (the whole floor is searched again every 3rd frame and as soon as anything is doubtful); the image quality is measured on those full searches. With the rest of round 5b the vision is ~1.5x faster (the Pi saw the line ~6 times a second). Off = the full slow path of round 5, to compare."),
     # === [P] end ===
     Param("thr_mode", "auto", "Vision", "Threshold mode (simple)", kind="choice",
           choices=("auto", "manual")),
@@ -153,9 +161,11 @@ PARAMS = [
     Param("cam_pan_gain", -1.0, "Geometry", "Camera yaw per pan-servo degree", -2.0, 2.0, 0.01,
           hint="-1: one servo degree more = one degree more to the LEFT. Measured by the calibration ('Pan gain' "
                "step), so positions stay right when the head pans."),
-    Param("cam_servo_lag_s", 0.08, "Geometry", "Head servo lag (s)", 0.0, 0.5, 0.01,
+    Param("cam_servo_lag_s", 0.15, "Geometry", "Head servo lag (s)", 0.0, 0.5, 0.01,
           hint="Time between a head command and the picture moving (servo + camera delay). Each frame is measured "
-               "with the angles the head had this long before it was received. Measured by the calibration ('Servo lag' step)."),
+               "with the angles the head had this long before it was received. Measured by the calibration ('Servo lag' step). "
+               "The real chain is ~0.13 s (~0.08 s of servo plus ~0.05 s of camera delay: the frames are stamped when they "
+               "arrive); until it is measured, frames taken while the head turns count less in the line memory."),
     Param("cam_lens_arm_cm", 2.0, "Geometry", "Lens in front of the tilt axis (cm)", 0.0, 6.0, 0.1,
           hint="Lever arm of the head: distance from the tilt servo's axis to the lens, along the viewing direction. "
                "The lens moves on it when the head tilts (2 cm lowers it by 0.6 cm between 20 and 40 deg). "
@@ -206,9 +216,10 @@ PARAMS = [
                "still sees far enough for the cruise speed (reaction + braking distance), with no walls in the "
                "picture and the smallest blind zone. Recomputed when the autopilot starts and by the 'Auto view' "
                "button; with the active camera on, it also follows the speed while driving. Needs a calibrated camera."),
-    Param("view_look_min_cm", 45, "Camera", "Auto view: see at least this far ahead (cm)", 20, 100, 1, "int",
+    Param("view_look_min_cm", 70, "Camera", "Auto view: see at least this far ahead (cm)", 20, 100, 1, "int",
           hint="Even when slow the camera keeps this much floor in view: enough tape to measure its direction and "
-               "to see a bend coming."),
+               "to see a bend coming. With a low camera (8 cm) looking further costs almost no blind zone (6.5 cm "
+               "at 45 cm, 7.6 cm at 70 cm) but shows a whole 30 cm bend, a 16 cm hole and a box on the line."),
     Param("view_far_limit_cm", 150, "Camera", "Auto view: the floor ends about here (cm)", 60, 400, 5, "int",
           hint="Beyond this distance the picture is taken to be walls, furniture and window reflections: the top "
                "of the picture is kept below it. The perception's own floor-limit estimate replaces it when known."),
@@ -222,6 +233,37 @@ PARAMS = [
           hint="At the look-ahead distance the tape should still be this many pixels wide (of 640) to be measured "
                "reliably; the explanation warns when it is not."),
     # === [G] end ===
+    # === [C] calibration robustness, guidance & self-test (round 5): new Params go below this line ===
+    Param("calib_expect_camera", "auto", "Geometry", "Calibration: camera to expect", kind="choice",
+          choices=("auto", "cm3", "cm2", "cm3_wide", "cm1"),
+          hint="Used only when the camera does not report its sensor (auto = the sensor's field of view, else the "
+               "configured one). cm3 = Camera Module 3 (54 deg in the 640 x 480 picture), cm2 = Camera Module 2 "
+               "(62 deg), cm3_wide = Module 3 Wide (83 deg), cm1 = Module 1 (54 deg). The calibration starts there."),
+    Param("calib_expect_height_cm", 0.0, "Geometry", "Calibration: expected lens height (cm, 0 = unknown)", 0, 40, 0.5,
+          hint="A starting guess for the solver (not a measurement: type your ruler measurement in the calibration "
+               "dialog). About 8 cm on the kit's head, 18 cm on the printed head."),
+    Param("calib_expect_tape_cm", 0.0, "Geometry", "Calibration: tape width to suggest (cm, 0 = the saved one)", 0, 15, 0.1,
+          hint="Pre-fills the tape width in the calibration dialog (measure it with a ruler anyway)."),
+    Param("calib_sweep", "adaptive", "Geometry", "Calibration: head sweep", kind="choice", choices=("adaptive", "fixed"),
+          hint="adaptive = the head steps outwards in each direction (steps scaled to the field of view) and stops "
+               "a direction as soon as the tape leaves the picture. fixed = the 15 poses of round 4 (a narrow or "
+               "cropped camera loses the tape in most of them)."),
+    Param("calib_fov_prior", "sensor", "Geometry", "Calibration: field of view from the camera sensor", kind="choice",
+          choices=("sensor", "free"),
+          hint="sensor = the field of view the Pi camera reports (sensor crop + lens) is the starting point and, when "
+               "too few head poses see the tape, it is used as fixed. free = round-4 behaviour: the configured value "
+               "as a loose guess only."),
+    Param("calib_relaxed_retry", True, "Geometry", "Calibration: retry with relaxed limits", kind="bool",
+          hint="When a fit is refused (rough, wrinkled tape edges; a view that disagrees), try again with the robust "
+               "tape measurement and looser limits (fit 2.5 px, width 12 %, quality 40) and say so in the result. "
+               "Off = round-4 strictness."),
+    Param("calib_log", True, "Geometry", "Calibration: save a log of every run", kind="bool",
+          hint="One picture per head pose, the measurements, the solver's inputs and outputs and the checks, in "
+               "pi/recordings/calibration/ (the 20 newest are kept, ~1 MB each). 'Download calibration log' in the "
+               "dialog zips the last one: send it to the team."),
+    Param("cam_calib_time", 0, "Geometry", "Time of the last camera calibration (set by the calibration)", 0, 4e9, 1,
+          "int", hint="Unix time when the camera calibration was last saved; the self-test reports its age. 0 = unknown."),
+    # === [C] end ===
     # --- autopilot (path follower) ----------------------------------------
     Param("car_speed_mps", 0.5, "Autopilot", "Car speed at 100% power (m/s)", 0.1, 2.0, 0.05,
           hint="Measure: drive 1 m at 100% and time it. It sets sideways-acceleration limits and the latency compensation."),
@@ -264,8 +306,8 @@ PARAMS = [
     # === [T] smart tracking (round 4): speed modes, line hypotheses, lost-line recovery, sharp turns ===
     Param("drive_profile", "normal", "Autopilot", "Speed mode", kind="choice", choices=("guide", "normal", "race"),
           hint="guide = guiding a person on foot: the recommended walking pace below, gentle acceleration and braking, smooth stops. normal = Autopilot cruise with the Safety / speed knob. race = as fast as the physics allows (bends, braking distance, what the camera sees, detection confidence); the Safety / speed knob still scales it."),
-    Param("guide_speed_mps", 0.35, "Autopilot", "Guide mode: walking pace (m/s)", 0.10, 0.80, 0.01,
-          hint="Top speed in guide mode. Recommended 0.30-0.50 m/s for a person walking slowly behind the car (0.35 by default). Needs a correct 'Car speed at 100% power'."),
+    Param("guide_speed_mps", 0.30, "Autopilot", "Guide mode: walking pace (m/s)", 0.10, 0.80, 0.01,
+          hint="Top speed in guide mode. Recommended 0.30-0.50 m/s for a person walking slowly behind the car (0.30 by default: the calm, predictable pace; the bends, the braking and the start are gentler than in the other modes). Needs a correct 'Car speed at 100% power'."),
     Param("speed_override_mps", 0.0, "Autopilot", "Speed override (m/s, 0 = off)", 0.0, 2.0, 0.01,
           hint="Your own top speed, in any speed mode: replaces the mode's cruise speed (0 = use the mode's speed). The bends, the braking distance and the obstacles still slow the car down."),
     Param("track_smart", True, "Autopilot", "Smart route memory (competing line hypotheses)", kind="bool",
@@ -288,6 +330,14 @@ PARAMS = [
           hint="During a sharp-corner manoeuvre the inner rear wheel is slowed further (1 = stopped: the car pivots around it). Makes the turn tighter than the steering lock alone. 0 = steering lock only."),
     Param("axle_yaw_share", 0.3, "Autopilot", "How much the rear wheels turn the car (0-1)", 0.0, 0.8, 0.05,
           hint="When the rear wheels are driven with a bigger speed difference than the bend needs, this share of the extra difference turns the car (the rest is tyre slip). Used by the dead reckoning and the corner planning. Tune it so that a full-lock corner with extra vectoring ends up where the Path planner card says."),
+    Param("vis_speed", True, "Autopilot", "Speed from what the camera sees", kind="bool",
+          hint="[T3] In every speed mode (race too) the car never drives faster than it can stop within the line the "
+               "camera CONFIRMS ahead (seen in two frames, still in the picture), with the measured frame rate and "
+               "delay: a bend leaving the picture by its side, a short detection or a slow Pi (6 fps) slow it down."),
+    Param("head_timing", True, "Autopilot", "Head moves timed between frames (lag-aware)", kind="bool",
+          hint="[T3] The tracking's head moves are commanded ahead of time (the car's own turn during the servo + "
+               "camera delay is taken into account) and made in steps between two frames, so that the frames are "
+               "taken with a still head whose angle is known. Off = the head goes straight to each new direction."),
     # === [T] end ===
     # --- obstacles: distance sensor ("radar") + camera -----------------------
     Param("sonic_enabled", True, "Obstacles", "Use the distance sensor (ultrasonic)", kind="bool",
@@ -300,6 +350,30 @@ PARAMS = [
     Param("obstacle_learned", True, "Obstacles", "Use the learned obstacle colour (pi/models/obstacle_colour.npz)", kind="bool"),
     Param("obstacle_stop_cm", 18, "Obstacles", "Stop this far before an obstacle (cm)", 5, 60, 1, "int",
           hint="The autopilot slows down so it can stop here, waits while the obstacle is there, and drives on once it is gone."),
+    # === [M] obstacle on the line: wait (as before) or go around it; "Join a line" (car/maneuvers.py) ===
+    Param("obstacle_action", "wait", "Obstacles", "Obstacle on the line", kind="choice", choices=("wait", "bypass"),
+          hint="wait = stop in front of it until it goes (the behaviour so far). bypass = go around it: check it several times, look for an arrow sign on it (head up and down), pass on the arrow's side (else the default side), find the tape again beyond it and merge back onto it in one smooth curve."),
+    Param("bypass_default_side", "right", "Obstacles", "Go around: side without an arrow", kind="choice",
+          choices=("right", "left"), hint="The side the car passes on when no arrow is found on the obstacle."),
+    Param("bypass_arrow_scan", True, "Obstacles", "Go around: look for an arrow on the obstacle", kind="bool",
+          hint="The head looks at the obstacle low, middle and high (about 3 s) and searches a LEFT / RIGHT block arrow (dark on light or light on dark). Off = always the default side, at once."),
+    Param("bypass_confirm_n", 3, "Obstacles", "Go around: checks before deciding", 2, 6, 1, "int",
+          hint="The car stops, looks level at the obstacle and needs this many separate observations of it (an echo of the distance sensor or the camera's obstacle detector, 0.25 s apart) before it announces it and goes around. Five misses in a row = false alarm: it drives on."),
+    Param("bypass_gap_cm", 40, "Obstacles", "Go around: stop this far before the obstacle (cm)", 10, 60, 1, "int",
+          hint="In go-around mode the car stops at least this far away (when it sees the obstacle early enough), so it can swing out without backing up."),
+    Param("bypass_margin_cm", 10, "Obstacles", "Go around: side clearance (cm)", 3, 30, 1, "int",
+          hint="Free space kept between the car's side and the obstacle while passing it."),
+    Param("bypass_reverse_max_cm", 20, "Obstacles", "Go around: back up at most (cm)", 0, 40, 1, "int",
+          hint="If the car stands too close to swing out it backs up straight (after a truck beep), at most this far. 0 = never backs up."),
+    Param("bypass_obstacle_width_cm", 20, "Obstacles", "Go around: assumed obstacle width (cm)", 5, 60, 1, "int",
+          hint="Used when only the distance sensor sees the obstacle (the camera measures the width when it sees it; the larger of the two is used)."),
+    Param("bypass_depth_cm", 25, "Obstacles", "Go around: assumed obstacle depth (cm)", 5, 100, 1, "int",
+          hint="The camera cannot see how deep the obstacle is: the car comes back to the tape only this far beyond its front face (and only if the camera sees no obstacle on the way back)."),
+    Param("bypass_search_max_cm", 100, "Obstacles", "Go around: look for the tape for at most (cm)", 30, 300, 5, "int",
+          hint="Beyond the obstacle the car drives along its lane looking for the tape. After this distance without tape it stops and looks around (as 'Join a line')."),
+    Param("maneuver_speed_mps", 0.15, "Obstacles", "Manoeuvre speed (m/s)", 0.08, 0.40, 0.01,
+          hint="Speed while going around an obstacle and while joining a line (slow: the car drives where there is no tape)."),
+    # === [M] end ===
     # === [D] autopilot session recording & interface: new Params go below this line ===
     Param("session_record", True, "Sessions", "Record every autopilot run", kind="bool",
           hint="Each time the autopilot engages, the camera video, the tracking view and ~20 lines per second of data "
@@ -382,13 +456,29 @@ PARAMS = [
     # === [P] end ===
     Param("lens_position", 5.0, "Camera", "Focus (dioptres, 0 = far)", 0, 10, 0.5,
           hint="Camera Module 3 only. 5 = sharp at about 20 cm. Applied at start-up."),
+    # === [E] simulator (server.py --sim, car/simcar.py): new Params go below this line ===
+    Param("sim_track", "s_curve", "Simulator", "Simulated track", kind="choice",
+          choices=("straight", "s_curve", "corner", "zigzag90", "zigzag120", "holes", "loop"),
+          hint="Simulator only (python server.py --sim): the tape the simulated car drives on. Changing it puts the car back at the start of the new track. corner = 30 cm radius bend, zigzag90 / zigzag120 = sharp corners, holes = 6, 12 and 16 cm missing pieces, loop = closed circuit with a chicane. No effect on the real car."),
+    Param("sim_reflections", True, "Simulator", "Simulated glossy floor reflections", kind="bool",
+          hint="Simulator only: windows and ceiling lights reflected by the glossy floor (soft bright patches that move with the camera, not with the floor), and the walls / windows above the floor. Off = a matte floor in an endless room."),
+    Param("sim_obstacle_cm", 0, "Simulator", "Simulated obstacle ahead (cm, 0 = none)", 0, 150, 5, "int",
+          hint="Simulator only: puts a cardboard box on the track this far ahead of the car (seen by the camera and the distance sensor). Back to 0 removes it - the autopilot should then drive on."),
+    Param("sim_obstacle_arrow", "none", "Simulator", "Arrow sign on the simulated obstacle", kind="choice",
+          choices=("none", "left", "right"),
+          hint="Simulator only: a white sheet with a black arrow on the box, telling on which side to pass it (the 'go around' obstacle mode reads it)."),
+    Param("sim_start_side_cm", 0, "Simulator", "Start beside the tape (cm, + = right)", -120, 120, 5, "int",
+          hint="Simulator only: puts the car this far beside the start of the tape (0 = on it), to try 'Join a line'."),
+    Param("sim_start_yaw_deg", 0, "Simulator", "Start turned away from the tape (deg, + = right)", -180, 180, 5, "int",
+          hint="Simulator only: the car starts turned by this angle from the tape's direction, to try 'Join a line'."),
+    # === [E] end ===
 ]
 
 SPEC = {p.key: p for p in PARAMS}
 
 # Settings are saved with every key, so a new default would never reach a car that already saved the old one.
 # When a default changes meaning, add its key here: it is dropped from files saved by an older version.
-CONFIG_VERSION = 6
+CONFIG_VERSION = 7
 MIGRATIONS = {
     4: ("cam_center_pan", "cam_center_tilt"),               # camera rest position is the servos' own 90/90 again
     2: ("vision_mode", "steer_slew", "gain_speed_comp"),   # tape detector became the default; steering rework
@@ -461,6 +551,13 @@ class Config:
         if saved_version < 6 and float(data.get("tape_width_cm", 3.0)) == 5.0:
             # 5 cm was the old default, never measured: the team's tape is 3 cm (18 Nov 2026).
             data.pop("tape_width_cm", None)
+        if saved_version < 7:
+            # Round 5 (end-to-end simulator): old defaults that were never chosen by the team move to the new ones.
+            for key, old in (("view_look_min_cm", 45), ("guide_speed_mps", 0.35)):
+                if key in data and abs(float(data[key]) - old) < 1e-6:
+                    data.pop(key)
+            if not data.get("cam_calib_done") and abs(float(data.get("cam_servo_lag_s", 0.08)) - 0.08) < 1e-6:
+                data.pop("cam_servo_lag_s", None)   # 0.08 s left out the camera delay; measured 0.145-0.155 s
         for k, v in data.items():
             if k in SPEC:
                 self._v[k] = _coerce(SPEC[k], v)

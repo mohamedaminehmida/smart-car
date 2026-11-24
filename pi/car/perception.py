@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 
 from .camera_pose import camera_for_pose, reference_pose
+from .cpu_timing import Laps
 from .floor_model import FloorModel
 from .geometry import CameraModel, calibrate_pitch
 from .ground_motion import GroundMotion
@@ -226,7 +227,7 @@ class Perception:
         key = tuple(c[k] for k in ("cam_hfov_deg", "cam_height_cm", "cam_pitch_deg", "tape_width_cm",
                                    "cam_roll_deg", "cam_mount_yaw_deg", "tape_proc_height", "tape_contrast",
                                    "tape_min_score", "tape_gap_cm", "tape_learned", "tape_model_weight",
-                                   "tape_colour_memory", "tape_top_start"))
+                                   "tape_colour_memory", "tape_top_start", "vision_fast", "tape_floor_jump"))
         if key != self._tape_key:
             model = None
             if c["tape_learned"]:
@@ -237,7 +238,8 @@ class Perception:
                             min_score=float(c["tape_min_score"]), tape_width_m=float(c["tape_width_cm"]) / 100.0,
                             gap_max_m=float(c["tape_gap_cm"]) / 100.0, model=model,
                             model_weight=float(c["tape_model_weight"]), colour_memory=bool(c["tape_colour_memory"]),
-                            top_start_policy=bool(c["tape_top_start"]))
+                            top_start_policy=bool(c["tape_top_start"]), fast=bool(c["vision_fast"]),
+                            floor_jump=float(c["tape_floor_jump"]) or None)
             old = self._tape
             self._tape = TapeDetector(cam or self.camera_model(), tc)
             if old is not None:
@@ -292,7 +294,7 @@ class Perception:
         if self._cam_moved(self._obs.camera, cam, self.POSE_REBUILD_DEG):
             self._obs.camera = cam
             self._obs._size = None             # its processing-size camera is rebuilt
-        found = self._obs.detect(frame)
+        found = self._obs.detect(frame, now)
         path = res.path_m if res.found and res.path_m else None
         ahead = [o for o in found if lateral_gap(o, path, corridor_half_m) <= 0.0]
         res.debug["obstacles"] = found
@@ -314,13 +316,16 @@ class Perception:
 
     # -- detection ----------------------------------------------------------------------
     def process(self, frame, ts, frame_id):
+        laps = self.ms = Laps()          # [P3] milliseconds per stage -> res.debug["ms"] (tools/bench_cpu.py)
         h, w = frame.shape[:2]
         self.frame_size = (w, h)
         pose = self.pose = self.frame_pose(ts)
         cam = self.camera_model(w, h, pose)
         mode = self.cfg["vision_mode"]
+        laps.lap("camera_model")
         # [P] where the floor ends in this frame (geometry + the picture + memory): shared by every detector
         fl = self.floor_limit = self._floor_limit(frame, cam, ts)
+        laps.lap("floor_model")
         if mode == "simple":
             res = self.simple.process(frame, self.cfg, ts, frame_id,
                                       floor_limit=None if fl is None or fl.v <= 0 else
@@ -334,11 +339,18 @@ class Perception:
         if fl is not None:
             res.floor_limit_v = round(float(fl.v), 1)
             res.debug["floor"] = fl
+        laps.lap("detector")
         if self.probe is not None:
             try:
                 self.probe(frame, res)
             except Exception as e:  # a calibration bug must not stop the vision
                 print("calibration probe error:", repr(e))
+            laps.lap("calib_probe")
+        det_ms = getattr(res.debug.get("det"), "ms", None) if res.debug else None
+        if det_ms:
+            laps["detector"] = max(laps["detector"] - sum(det_ms.values()), 0.0)   # (what is left: set-up, post)
+            laps.add(det_ms, "tape.")
+        res.debug["ms"] = laps
         return res
 
     def geometry_trusted(self):
@@ -355,6 +367,7 @@ class Perception:
         if not self.cfg["floor_limit_auto"]:
             return None
         try:
+            self.floor.fast = bool(self.cfg["vision_fast"])
             return self.floor.update(frame, cam, ts, calibrated=self.geometry_trusted())
         except Exception as e:      # an estimate must never stop the vision
             print("floor limit error:", repr(e))
@@ -468,13 +481,20 @@ class Perception:
             res.end_in_view = getattr(m, "end_in_view", None)
         near = P[P[:, 1] <= float(self.cfg["view_far_cm"]) / 100.0]   # tight bends are fitted better over a short range
         P = near if len(near) >= 3 else P
-        deg = 2 if len(P) >= 5 else 1
+        # [E] A parabola through a short piece, evaluated beyond it, is wild: the simulator's low camera (8 cm) saw
+        # the tape only from 11 to 17 cm, and the parabola gave "offset +25 cm, angle 73 deg" at z_ref = 30 cm for a
+        # tape straight under the car, so the autopilot refused to start ("no steady line"). Degree 2 needs 15 cm of
+        # tape; angle and curvature are read where the tape was seen, the offset at z_ref along that tangent.
+        span = float(np.ptp(P[:, 1]))
+        deg = 2 if len(P) >= 5 and span >= 0.15 else 1
         coef = np.polyfit(P[:, 1], P[:, 0], deg)
         poly, z_ref = np.poly1d(coef), det.cfg.z_ref
-        slope = float(poly.deriv()(z_ref))
+        z_eval = min(max(z_ref, float(P[:, 1].min())), float(P[:, 1].max()))
+        slope = float(poly.deriv()(z_eval))
         res.found, res.reason = True, "ok"
-        res.offset_m, res.heading_deg = float(poly(z_ref)), math.degrees(math.atan(slope))
-        res.curvature = float(poly.deriv(2)(z_ref)) / (1 + slope ** 2) ** 1.5 if deg == 2 else 0.0
+        res.offset_m = float(poly(z_eval)) + slope * (z_ref - z_eval)
+        res.heading_deg = math.degrees(math.atan(slope))
+        res.curvature = float(poly.deriv(2)(z_eval)) / (1 + slope ** 2) ** 1.5 if deg == 2 else 0.0
         res.visible_m, res.conf = float(P[:, 1].max()), m.confidence
         if ev.get("width_ok") is False:
             res.conf *= 0.8          # followed, but the geometry and the band disagree: a little less sure

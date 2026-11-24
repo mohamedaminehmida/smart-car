@@ -36,6 +36,18 @@ the curved tape was lost as "a line that starts at the top" (perspective -1) and
     pixels (_cross_width); a band that runs out of the picture is only a lower bound (`width_partial`);
   * sharp vertices of the same tape (a 120 deg zigzag) are traced through instead of ending there (_vertex_exit).
 
+Round 5b ([P3], 18-19 Nov 2026): the Pi saw the line ~6 times a second (the detector took 41 ms per frame on the dev
+container, the Pi is ~3x slower). Per stage timings in `self.ms` (tools/bench_cpu.py). Faster, same answers:
+  * only the floor rows are processed (region of interest below the floor limit, `_roi_row`);
+  * the floor level from one histogram per block instead of 48 sorts, the thickness profile with np.partition, the
+    row-by-row trace on lists of runs, the tracing walk on a grid of its floor points, the projections of one frame
+    with a cached rotation (`_FrameCamera`), the cuts of the width measurement in one projection;
+  * Param vision_fast (default on; off = the full path, to compare): while the line is followed without doubt only
+    the blobs near it are analysed (`_search_window`, a full search at least every FULL_EVERY frames), the image
+    quality is measured on the full searches.
+And more robust: the floor level is reflection-proof (Param tape_floor_jump, `_floor_level`): a tape running between
+two window reflections is no longer lost.
+
 Why a new detector? Measured on real videos of the track:
   * the tape is not white but grey-beige (brightness ~150-170 / 255),
   * the floor is dark (60-110) but glossy: reflections of windows, chairs and table legs are
@@ -67,6 +79,7 @@ from typing import List, Optional
 import cv2
 import numpy as np
 
+from .cpu_timing import Laps
 from .geometry import CameraModel
 from .image_quality import measure as measure_quality
 from .line_detector import LineMeasurement
@@ -106,6 +119,70 @@ class TapeConfig:
     top_margin: float = 1.2           # a band hanging from the top edge needs min_score + this to be followed
     alt_margin: float = 1.2           # other candidates within this of min_score are reported as alternatives
     motion_veto: float = 0.25         # ground_motion below this (measured, car moving) = not on the floor
+    # --- round 5b [P3]: speed --------------------------------------------------------------------------
+    fast: bool = True                 # Param vision_fast: region of interest, cheaper evidence (False = as before)
+    floor_jump: Optional[float] = None  # Param tape_floor_jump: reflection-proof floor level (e.g. 35; None = off)
+
+
+class _PointGrid:
+    """[P3] Floor points bucketed in square cells of side `cell`: near(q) = the indices (ascending) of the points in
+    the 3 x 3 cells around q, which contains every point closer to q than `cell`."""
+
+    def __init__(self, pts, cell):
+        self.cell = float(cell)
+        ij = np.floor(np.asarray(pts, float) / self.cell).astype(np.int64)
+        key = ij[:, 0] * 1000003 + ij[:, 1]
+        order = np.argsort(key, kind="stable")
+        ks = key[order]
+        cut = np.flatnonzero(np.diff(ks)) + 1
+        starts = np.r_[0, cut]
+        self.cells = {int(ks[a]): order[a:b] for a, b in zip(starts, np.r_[cut, len(ks)])} if len(ks) else {}
+
+    def near(self, q):
+        i, j = int(math.floor(q[0] / self.cell)), int(math.floor(q[1] / self.cell))
+        got = [self.cells[key] for key in ((i + di) * 1000003 + (j + dj) for di in (-1, 0, 1) for dj in (-1, 0, 1))
+               if key in self.cells]
+        if not got:
+            return np.zeros(0, np.intp)
+        return np.sort(np.concatenate(got)) if len(got) > 1 else got[0]
+
+
+def _clip(x, lo, hi):
+    """np.clip for one number, without numpy's overhead (the same value, NaN stays NaN)."""
+    return lo if x < lo else hi if x > hi else x
+
+
+class _FrameCamera:
+    """[P3] The camera model of one frame, with its rotation, position and intrinsics computed once: the tracing
+    projects points between the picture and the floor ~50 times per frame and CameraModel rebuilds its rotation
+    matrix on every call (0.1 ms each on the dev PC). The same formulas, in the same order, as
+    geometry.CameraModel.pixel_to_ground / ground_to_pixel (identical results); everything else is the model's."""
+
+    def __init__(self, cam):
+        self._cam = cam
+        self._R, self._C = cam.R(), cam.C()
+        self._fx, self._fy, self._cx, self._cy = cam.fx, cam.fy, cam.cx, cam.cy
+        self._off = np.array([cam.x_m, 0, cam.z_m])
+
+    def __getattr__(self, name):
+        return getattr(self._cam, name)
+
+    def pixel_to_ground(self, u, v):
+        u, v = np.asarray(u, float), np.asarray(v, float)
+        d = np.stack([(u - self._cx) / self._fx, (v - self._cy) / self._fy, np.ones_like(u)], -1) @ self._R
+        dy = d[..., 1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t = np.where(dy < -1e-9, -self._cam.height_m / dy, np.nan)
+        C = self._C
+        return C[0] + t * d[..., 0] - self._cam.x_m, C[2] + t * d[..., 2] - self._cam.z_m
+
+    def ground_to_pixel(self, X, Z):
+        P = np.stack([np.atleast_1d(X), np.zeros_like(np.atleast_1d(X)), np.atleast_1d(Z)], -1) + self._off
+        P = np.atleast_2d(np.asarray(P, float))
+        pc = (self._R @ (P - self._C).T).T
+        z = pc[:, 2]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.stack([self._fx * pc[:, 0] / z + self._cx, self._fy * pc[:, 1] / z + self._cy], 1)
 
 
 @dataclass
@@ -115,12 +192,18 @@ class Candidate:
     feats: dict
     contour: np.ndarray
     pix: Optional[tuple] = None       # (rows, cols) of its pixels at the processing resolution
+    prof: Optional[tuple] = None      # [P3] its thickness profile (TapeDetector._profile), computed once
 
 
 class TapeDetector:
     MAX_JUMPS = 3           # holes jumped along one line
     MAX_JUMP_Z = 1.2        # m: farther away a "piece after a hole" is too few pixels to trust
     MAX_VERTICES = 2        # [P2] sharp vertices (zigzag) followed along one line
+    ROI_MARGIN = 12         # [P3] rows processed above the floor limit (filter neighbourhoods, see detect)
+    FULL_EVERY = 3          # [P3] the whole floor is searched at least every 3rd frame (see _search_window) ...
+    WINDOW_FRAC = 0.08      # ... else only blobs within 8 % of the picture width of the last tape
+    CLEAR_LEAD = 1.0        # ... when that tape scored min_score + this or more
+    CLEAR_MARGIN = 1.5      # ... and no other blob came within this of its score
 
     def __init__(self, camera: CameraModel, cfg: Optional[TapeConfig] = None):
         self.camera = camera
@@ -132,12 +215,23 @@ class TapeDetector:
         self.floor_limit = None    # (row at the middle column, slope rows/column, confidence), processing pixels
         self.motion_scorer = None  # callable(cands, mask, cam, top): adds feats["ground_motion"] (ground_motion.py)
         self.blur = 0.0            # 0 sharp .. 1 very blurred, smoothed over frames
+        self.search = "full"       # [P3] how this frame was searched: "full" or "window" (around the last line)
+        self._search_st = None
+        self._last_quality = None
         from .tape_model import TapeColourMemory
         self.colour = TapeColourMemory()
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
-    def _floor_level(L, top, blocks_x=8, blocks_y=6, pct=25):
+    def _floor_level(L, top, blocks_x=8, blocks_y=6, pct=25, jump=None):
+        """Local floor brightness: the 25th percentile of blocks (each with its left and right neighbours).
+        jump ([P3], round 5b): a block whose level is more than `jump` grey levels above that of a neighbouring
+        block (left, right, above or below) takes the darker neighbour's level instead (applied twice: two blocks
+        deep). Why: two window reflections on
+        either side of the tape fill whole blocks; their "floor" became the reflections' brightness and the tape
+        running between them was no longer brighter than it (simulator, round 5: the tape was lost there). The
+        floor itself changes slowly from block to block (lighting): a jump between neighbouring blocks means the
+        darker quarter of the brighter one is not floor."""
         full_shape = L.shape
         y0 = top
         step = 3 if full_shape[0] - y0 >= 6 * blocks_y else 1
@@ -145,16 +239,47 @@ class TapeDetector:
         H, W = L.shape
         ys = np.linspace(0, H, blocks_y + 1).astype(int)
         xs = np.linspace(0, W, blocks_x + 1).astype(int)
-        grid = np.zeros((blocks_y, blocks_x), np.float32)
-        for i in range(blocks_y):
-            for j in range(blocks_x):
-                # each block also looks at its neighbours (window 3x wider) for stability
-                xa, xb = xs[max(j - 1, 0)], xs[min(j + 2, blocks_x)]
-                grid[i, j] = np.percentile(L[ys[i]:ys[i + 1], xa:xb], pct)
+        grid = TapeDetector._block_percentiles(L, ys, xs, pct)
         H, W = full_shape
         bg = np.zeros((H, W), np.float32)
         bg[y0:] = cv2.resize(grid, (W, H - y0), interpolation=cv2.INTER_LINEAR)
+        if jump:
+            g2 = grid
+            for _ in range(2):
+                pad = np.pad(g2, 1, mode="edge")
+                darkest = np.minimum.reduce([pad[1:-1, :-2], pad[1:-1, 2:], pad[:-2, 1:-1], pad[2:, 1:-1]])
+                g2 = np.where(g2 - darkest > jump, darkest, g2).astype(np.float32)
+            if not np.array_equal(g2, grid):
+                bg[y0:] = cv2.resize(g2, (W, H - y0), interpolation=cv2.INTER_LINEAR)
         return bg
+
+    @staticmethod
+    def _block_percentiles(L, ys, xs, pct):
+        """[P3] np.percentile(L[ys[i]:ys[i+1], xs[j-1]:xs[j+2]], pct) for every block (i, j) - each block with its
+        left and right neighbours - from ONE histogram of the uint8 picture per block, instead of 48 sorts (8 ms
+        on the Pi). The same numbers as np.percentile ('linear': between the order statistics k and k+1, k =
+        floor(q (n - 1)), with numpy's own interpolation formula)."""
+        by, bx = len(ys) - 1, len(xs) - 1
+        ri = np.repeat(np.arange(by), np.diff(ys))
+        ci = np.repeat(np.arange(bx), np.diff(xs))
+        cell = (ri[:, None] * bx + ci[None, :]) * 256 + L[:ys[-1], :xs[-1]].astype(np.int64)
+        hist = np.bincount(cell.ravel(), minlength=by * bx * 256).reshape(by, bx, 256)
+        win = hist.copy()                                   # each block with its left and right neighbours
+        win[:, 1:] += hist[:, :-1]
+        win[:, :-1] += hist[:, 1:]
+        cum = np.cumsum(win, axis=2)                        # (by, bx, 256)
+        n = cum[:, :, -1]
+        q = pct / 100.0 * (np.maximum(n, 1) - 1).astype(np.float64)
+        k = np.floor(q)
+        t = q - k
+        k = k.astype(np.int64)
+        # value of order statistic k = the first level whose cumulative count exceeds k
+        a = np.count_nonzero(cum <= k[:, :, None], axis=2).astype(np.float64)
+        k1 = np.minimum(k + 1, np.maximum(n, 1) - 1)
+        b = np.count_nonzero(cum <= k1[:, :, None], axis=2).astype(np.float64)
+        d = b - a
+        out = np.where(t >= 0.5, b - d * (1 - t), a + d * t)
+        return out.astype(np.float32)
 
     def horizon_row(self, H):
         c = self.cfg
@@ -164,59 +289,73 @@ class TapeDetector:
 
     @staticmethod
     def _profile(ys, xs, nb=8):
-        """Thickness profile along the main axis: (mean row, thickness) per bin."""
-        P = np.stack([xs, ys], 1).astype(np.float64)
-        m = P.mean(0)
-        cov = np.cov((P - m).T) + 1e-6 * np.eye(2)
+        """Thickness profile along the main axis: (mean row, thickness) per bin.
+        [P3] Same statistics as before, written for blobs of 10-30 thousand pixels (a glow merged with the tape): the
+        covariance from three dot products, the pixels of each bin picked by a mask and only the two order statistics
+        needed taken (np.partition) - 3x faster than np.cov + lexsort."""
+        x = np.asarray(xs, np.float64)
+        y = np.asarray(ys, np.float64)
+        n = x.size
+        mx, my = x.mean(), y.mean()
+        dx, dy = x - mx, y - my
+        k = 1.0 / max(n - 1, 1)
+        cov = np.array([[dx @ dx * k, dx @ dy * k], [dx @ dy * k, dy @ dy * k]]) + 1e-6 * np.eye(2)
         ev, evec = np.linalg.eigh(cov)
         ax = evec[:, 1]
-        perp = np.array([-ax[1], ax[0]])
-        a = (P - m) @ ax
-        p = (P - m) @ perp
-        # vectorised per-bin statistics (one sort instead of one per bin)
-        span = a.max() - a.min() + 1e-9
-        bi = np.clip(((a - a.min()) / span * nb).astype(int), 0, nb - 1)
-        order = np.lexsort((p, bi))
-        ps = p[order]
+        a = dx * ax[0] + dy * ax[1]
+        p = dy * ax[0] - dx * ax[1]
+        a_min, a_max = a.min(), a.max()
+        span = a_max - a_min + 1e-9
+        bi = np.clip(((a - a_min) / span * nb).astype(np.intp), 0, nb - 1)
         counts = np.bincount(bi, minlength=nb)
-        starts = np.r_[0, np.cumsum(counts)[:-1]]
-        sy = np.bincount(bi, weights=P[:, 1], minlength=nb)
-        sx = np.bincount(bi, weights=P[:, 0], minlength=nb)
+        sy = np.bincount(bi, weights=y, minlength=nb)
+        sx = np.bincount(bi, weights=x, minlength=nb)
         rows, thick, cent = [], [], []
         for i in range(nb):
             cnt = counts[i]
             if cnt < 8:
                 continue
-            st = starts[i]
+            i5, i95 = int(0.05 * (cnt - 1)), int(0.95 * (cnt - 1))
+            part = np.partition(p[bi == i], (i5, i95))
             rows.append(sy[i] / cnt)
-            thick.append(ps[st + int(0.95 * (cnt - 1))] - ps[st + int(0.05 * (cnt - 1))] + 1)
+            thick.append(part[i95] - part[i5] + 1)
             cent.append((sx[i] / cnt, sy[i] / cnt))
-        length = a.max() - a.min()
+        length = a_max - a_min
         return np.array(rows), np.array(thick), np.array(cent), length, ax
 
     @staticmethod
     def _trace_from_bottom(comp, hv, g_peak, min_rows=12):
         """Follow a tape from the bottom row upwards. Expected width at row v:
         k * (v - horizon), k learned on the first rows. Wider runs (glow attached) are
-        trimmed on their blurred side; the trace stops when the tape is lost."""
+        trimmed on their blurred side; the trace stops when the tape is lost.
+        [P3] comp may be the blob's bounding box only (hv and g_peak in the same coordinates). The runs of every
+        row are found at once (one np.diff of the box) and walked as plain lists: the same decisions as the
+        row-by-row numpy version, about 10x cheaper (it ran once per blob reaching the bottom, ~300 rows each)."""
         H, W = comp.shape
         ys = np.nonzero(comp.any(1))[0]
         if ys.size < min_rows:
             return None
+        pad = np.zeros((H, W + 2), np.int8)
+        pad[:, 1:-1] = comp
+        d = np.diff(pad, axis=1)
+        s_r, s_c = np.nonzero(d == 1)
+        e_c = np.nonzero(d == -1)[1]                       # (row-major: the ends pair with the starts)
+        bounds = np.searchsorted(s_r, np.arange(H + 1)).tolist()
+        s_c, e_c = s_c.tolist(), e_c.tolist()
         out = np.zeros_like(comp)
         prev_c, k, widths, misses = None, None, [], 0
-        for v in range(ys.max(), ys.min() - 1, -1):
-            row = comp[v]
-            on = np.r_[0, row.astype(np.int8), 0]
-            st, en = np.nonzero(np.diff(on) == 1)[0], np.nonzero(np.diff(on) == -1)[0]
-            if st.size == 0:
+        for v in range(int(ys.max()), int(ys.min()) - 1, -1):
+            lo, hi = bounds[v], bounds[v + 1]
+            if lo == hi:
                 misses += 1
                 if misses > 4:
                     break
                 continue
-            centres = (st + en) / 2
-            i = int(np.argmin(np.abs(centres - prev_c))) if prev_c is not None else int(np.argmax(en - st))
-            a, b = int(st[i]), int(en[i])
+            if prev_c is not None:      # (the first of equals, as np.argmin / np.argmax)
+                i = min(range(lo, hi), key=lambda q: abs((s_c[q] + e_c[q]) / 2 - prev_c))
+            else:
+                i = max(range(lo, hi), key=lambda q: e_c[q] - s_c[q])
+            a, b = s_c[i], e_c[i]
             dist = max(v - hv, 1.0)
             if k is None:
                 widths.append((b - a) / dist)
@@ -243,22 +382,17 @@ class TapeDetector:
             misses = 0
             out[v, a:b] = True
             prev_c = (a + b) / 2
-        return out if out.sum() > 0 else None
+        return out if out.any() else None
 
     # ------------------------------------------------------------------ main
     def detect(self, frame) -> LineMeasurement:
         c = self.cfg
+        laps = self.ms = Laps()    # [P3] where the time goes (TrackResult.debug["ms"], tools/bench_cpu.py)
         self._pieces = {}          # sub-blobs created by splitting merged candidates
         H0, W0 = frame.shape[:2]
         s = c.proc_height / H0
-        img = cv2.resize(frame, (max(8, int(W0 * s)), c.proc_height), interpolation=cv2.INTER_AREA)
-        H, W = img.shape[:2]
-        self.cam = self.camera.for_size(W, H)
-        if c.white_balance:
-            img = self._gray_world(img)
-        L = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)          # brightness (faster than Lab)
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        glare = glare_map(img, hsv)
+        H, W = int(c.proc_height), max(8, int(W0 * s))
+        self.cam = _FrameCamera(self.camera.for_size(W, H))
 
         # floor = below the horizon (estimated from previous detections if not calibrated)
         hv = self.horizon_row(H)
@@ -272,25 +406,55 @@ class TapeDetector:
             limit_rows = v_mid + slope * (np.arange(W) - W / 2.0) + 0.01 * H
             top = int(np.clip(limit_rows.min(), 0, H - 10))
 
+        # [P3] Only the floor is processed: the rows from just above the floor limit down (region of interest). The
+        # picture above it (walls, windows) was converted, filtered and thrown away (cand[:top] = False) on every
+        # frame: a third to a half of the work with the camera 8-9 cm above the floor. r0 keeps a margin of
+        # ROI_MARGIN rows (the 3x3 / 5x5 filters near the limit see the same neighbours) and starts on a source row
+        # (the shrunk rows are then exactly the rows of the whole shrunk picture). Arrays keep the full size (zeros
+        # above r0), so every row index below is unchanged. vision_fast off: the whole picture, as before.
+        r0 = self._roi_row(top, H, H0) if c.fast else 0
+        self._r0 = r0
+        img = np.zeros((H, W, 3), np.uint8)
+        img[r0:] = cv2.resize(frame[int(round(r0 / s)):], (W, H - r0), interpolation=cv2.INTER_AREA)
+        if c.white_balance:
+            # (the colour balance of the WHOLE picture, as before: its mean is the mean of the camera frame)
+            img[r0:] = self._gray_world(img[r0:], means=cv2.mean(frame)[:3] if r0 else None)
+        L = np.zeros((H, W), np.uint8)
+        hsv = np.zeros((H, W, 3), np.uint8)
+        glare = np.zeros((H, W), np.float32)
+        L[r0:] = cv2.cvtColor(img[r0:], cv2.COLOR_BGR2GRAY)          # brightness (faster than Lab)
+        hsv[r0:] = cv2.cvtColor(img[r0:], cv2.COLOR_BGR2HSV)
+        glare[r0:] = glare_map(img[r0:], hsv[r0:])
+        laps.lap("prep")
+
         # local FLOOR brightness = 25th percentile in blocks (the floor is the darker part:
         # the tape and the reflections can cover up to 3/4 of a block without biasing it)
-        bg = self._floor_level(L, top)
+        bg = self._floor_level(L, top, jump=c.floor_jump)
         loc = L.astype(np.int16) - bg.astype(np.int16)
-        cand = (loc > c.contrast_min) & (hsv[..., 1] < c.s_max)
+        bright = loc > c.contrast_min
+        cand = bright & (hsv[..., 1] < c.s_max)
         cand[:top] = False
         if limit_rows is not None and limit_rows.max() > top + 1:
             cand &= np.arange(H, dtype=np.float32)[:, None] >= limit_rows[None, :].astype(np.float32)
+        laps.lap("background")
 
-        Lf = L.astype(np.float32)
-        g = np.hypot(cv2.Sobel(Lf, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(Lf, cv2.CV_32F, 0, 1, ksize=3)) / 8
+        Lf = L[r0:].astype(np.float32)
+        g_peak = np.zeros((H, W), np.float32)
+        g = cv2.magnitude(cv2.Sobel(Lf, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(Lf, cv2.CV_32F, 0, 1, ksize=3))
+        g *= 1.0 / 8
         # cut the mask along SHARP edges: the tape keeps a crisp border even where it
         # crosses a reflection glow, so it gets separated from the (blurred) glow
-        edges = cv2.Canny(cv2.GaussianBlur(L, (3, 3), 0), 40, 90)
-        cand &= cv2.dilate(edges, np.ones((2, 2), np.uint8)) == 0
-        cand = cv2.morphologyEx(cand.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        edges = np.zeros((H, W), np.uint8)
+        edges[r0:] = cv2.Canny(cv2.GaussianBlur(L[r0:], (3, 3), 0), 40, 90)
+        cand_u8 = np.zeros((H, W), np.uint8)
+        cand[r0:] &= cv2.dilate(edges[r0:], np.ones((2, 2), np.uint8)) == 0
+        cand_u8[r0:] = cv2.morphologyEx(cand[r0:].astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        cand = cand_u8
 
-        g_peak = cv2.dilate(g, np.ones((5, 5), np.uint8))       # strongest edge nearby
+        g_peak[r0:] = cv2.dilate(g, np.ones((5, 5), np.uint8))       # strongest edge nearby
+        laps.lap("edges")
         self._measure_blur(L, g_peak, top)
+        laps.lap("blur")
         V = hsv[..., 2]
         floorlike = ((np.abs(loc) < 18) & (hsv[..., 1] < 70)).astype(np.uint8)
         n, labels, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
@@ -300,8 +464,13 @@ class TapeDetector:
         labels = labels.astype(np.int32)
         next_label = n
         comp_ids = []
+        # [P3] while the tape is followed without doubt, only the blobs near it are analysed (search window)
+        near = self._search_window(labels, n, W, H) if c.fast else None
+        self.search = "full" if near is None else "window"
         for j in range(1, n):
             if stats[j, 4] < min_area:
+                continue
+            if near is not None and not near[j]:
                 continue
             comp_ids.append(j)
             if stats[j, 4] > 6 * min_area:
@@ -320,11 +489,15 @@ class TapeDetector:
         for j in list(comp_ids):
             if isinstance(j, tuple) or stats[j, 1] + stats[j, 3] < 0.85 * H:
                 continue
-            traced = self._trace_from_bottom(labels == j, hv, g_peak) if len(comp_ids) < 60 else None
-            if traced is not None and traced.sum() >= min_area:
-                ys_t, xs_t = np.nonzero(traced)
-                comp_ids.append(("split", j, (0, 0), traced))
+            x, y, bw, bh, _ = stats[j]
+            traced = self._trace_from_bottom(labels[y:y + bh, x:x + bw] == j, hv - y, g_peak[y:y + bh, x:x + bw]) \
+                if len(comp_ids) < 60 else None
+            if traced is not None and np.count_nonzero(traced) >= min_area:
+                comp_ids.append(("split", j, (x, y), traced))
+        laps.lap("components")
         cands, parent_of = [], {}
+        glare_hi, burnt_map = glare > 0.5, V >= 250        # ([P3] once per frame, not per candidate)
+        k3, k15 = np.ones((3, 3), np.uint8), np.ones((15, 15), np.uint8)
         for cid in comp_ids:
             if isinstance(cid, tuple):
                 _, parent, (x, y), piece = cid
@@ -333,37 +506,44 @@ class TapeDetector:
                 j = next_label
                 next_label += 1
                 parent_of[j] = parent
-                full = np.zeros((H, W), bool)
-                full[ys, xs] = True
-                self._pieces[j] = full
+                self._pieces[j] = (ys, xs)          # ([P3] its full-size mask is made only if it is chosen)
             else:
                 j = cid
                 x, y, bw, bh, area = stats[j]
                 ys, xs = np.nonzero(labels[y:y + bh, x:x + bw] == j)
                 ys, xs = ys + y, xs + x
-            contrast = float(np.median(loc[ys, xs]))
+            sy, sx = ys, xs                                  # (the pixels the statistics are taken from)
+            contrast = float(np.median(loc[sy, sx]))
             # work in a small window around the candidate (much faster than full-image ops)
             m8 = 9
-            x0, x1 = max(int(xs.min()) - m8, 0), min(int(xs.max()) + m8 + 1, W)
-            y0, y1 = max(int(ys.min()) - m8, 0), min(int(ys.max()) + m8 + 1, H)
+            y_min, y_max = int(ys[0]), int(ys[-1])          # (row-major order: the first and the last row)
+            x_min, x_max = int(xs.min()), int(xs.max())
+            x0, x1 = max(x_min - m8, 0), min(x_max + m8 + 1, W)
+            y0, y1 = max(y_min - m8, 0), min(y_max + m8 + 1, H)
             mm = np.zeros((y1 - y0, x1 - x0), np.uint8)
             mm[ys - y0, xs - x0] = 1
             # 1. edge sharpness (border pixels not on the image border / horizon cut)
-            border = cv2.morphologyEx(mm, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
-            rows_abs = np.arange(y0, y1)[:, None]
-            cols_abs = np.arange(x0, x1)[None, :]
-            border &= (rows_abs >= top + 2) & (rows_abs < H - 2) & (cols_abs >= 2) & (cols_abs < W - 2)
-            if border.sum() < 10:
+            # ([P3] the window's rows / columns outside the allowed range are cleared by slicing)
+            border = cv2.morphologyEx(mm, cv2.MORPH_GRADIENT, k3) > 0
+            border[:max(top + 2 - y0, 0)] = False
+            border[max(H - 2 - y0, 0):] = False
+            border[:, :max(2 - x0, 0)] = False
+            border[:, max(W - 2 - x0, 0):] = False
+            g_border = g_peak[y0:y1, x0:x1][border]
+            if g_border.size < 10:
                 continue
-            sharp = float(np.median(g_peak[y0:y1, x0:x1][border])) / max(contrast, 1)
+            sharp = float(np.median(g_border)) / max(contrast, 1)
             # surroundings: tape lies ON the floor, so a ring around it looks like floor
-            ring = (cv2.dilate(mm, np.ones((15, 15), np.uint8)) > 0) & (mm == 0) & (rows_abs >= top)
-            surround = float(floorlike[y0:y1, x0:x1][ring].mean()) if ring.any() else 0.0
+            ring = (cv2.dilate(mm, k15) > 0) & (mm == 0)
+            ring[:max(top - y0, 0)] = False
+            fl_ring = floorlike[y0:y1, x0:x1][ring]
+            surround = float(fl_ring.mean()) if fl_ring.size else 0.0
             if sharp < 0.08 or surround < 0.1:
                 continue          # cannot become the tape: skip the costly shape analysis
-            side = float(((xs < 0.03 * W) | (xs > 0.97 * W)).mean())
+            side = 0.0 if 0.03 * W <= x_min and x_max <= 0.97 * W else \
+                float(((xs < 0.03 * W) | (xs > 0.97 * W)).mean())
             # 2. perspective: thickness should shrink towards the horizon
-            rows, thick, cent, length, ax = self._profile(ys, xs)
+            rows, thick, cent, length, ax = self._profile(sy, sx)
             persp = 0.0
             if len(rows) >= 4:
                 lo, hi = np.argmax(rows), np.argmin(rows)        # nearest bin, farthest bin
@@ -376,23 +556,23 @@ class TapeDetector:
             thick_med = float(np.median(thick)) if len(thick) else 1.0
             elong = length / max(thick_med, 1.0)
             # 3. glare, 4. anchoring, 5. tracking
-            glare_frac = float((glare[ys, xs] > 0.5).mean())
-            anchor = float(ys.max() / H)
+            glare_frac = float(np.count_nonzero(glare_hi[sy, sx])) / sy.size
+            anchor = float(y_max / H)
             track = 0.0
             if self.prev_mask is not None:
-                track = float(self.prev_mask[ys, xs].mean())
+                track = float(np.count_nonzero(self.prev_mask[sy, sx])) / sy.size
             vertical = abs(ax[0]) < 0.1   # exactly vertical streak in the image
             extra = self._colour_texture_width(img, hsv, L, mm, ring, (x0, y0, x1, y1), contrast, rows, thick, cent)
             # [P] round 4 cues (see the module docstring)
             cnts, _ = cv2.findContours(mm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             flat = self._flatness(loc[y0:y1, x0:x1], mm, cnts)
-            burnt = float(np.count_nonzero(V[ys, xs] >= 250)) / ys.size
+            burnt = float(np.count_nonzero(burnt_map[sy, sx])) / sy.size
             step = extra["step"]
-            low = float((ys.max() - top) / max(H - 1 - top, 1))
+            low = float((y_max - top) / max(H - 1 - top, 1))
             on_limit = 0.0
             if limit_rows is not None and limit_conf >= 0.5:
-                on_limit = float(np.mean(ys < limit_rows[xs] + 0.06 * H))
-            soft = 1.0 if flat is None else float(np.clip((0.9 - flat) / 0.25, 0.0, 1.0))
+                on_limit = float(np.mean(sy < limit_rows[sx] + 0.06 * H))
+            soft = 1.0 if flat is None else _clip((0.9 - flat) / 0.25, 0.0, 1.0)
             # Motion blur softens the tape's border and its flat profile exactly like a reflection's. Only a
             # candidate that CONTINUES the tape of the last frames gets the benefit of the doubt, in proportion
             # to the blur of the frame; a new soft band in a blurred frame stays what it looks like.
@@ -400,19 +580,19 @@ class TapeDetector:
             sharp_eff = sharp * (1.0 + relax)
             # burnt-out pixels: the silver tape burns out too (seen on the real runs), but keeps a crisp border;
             # a burnt reflection sits in a soft glow
-            crisp = float(np.clip((0.25 - sharp_eff) / 0.1, 0.3, 1.0))
-            hand = (1.6 * np.clip((sharp_eff - 0.15) / 0.15, -1, 1)
-                     + 1.2 * np.clip((surround - 0.45) / 0.25, -1, 1)
+            crisp = _clip((0.25 - sharp_eff) / 0.1, 0.3, 1.0)
+            hand = (1.6 * _clip((sharp_eff - 0.15) / 0.15, -1, 1)
+                     + 1.2 * _clip((surround - 0.45) / 0.25, -1, 1)
                      - 2.5 * (side > 0.3)
                      + 1.0 * persp
-                     + 1.0 * np.clip((anchor - 0.5) / 0.4, -1, 1)
-                     + 0.5 * np.clip((elong - 2) / 4, -1, 1)
-                     + 1.0 * np.clip((length / H - 0.2) / 0.2, -1, 1)     # the tape is LONG
+                     + 1.0 * _clip((anchor - 0.5) / 0.4, -1, 1)
+                     + 0.5 * _clip((elong - 2) / 4, -1, 1)
+                     + 1.0 * _clip((length / H - 0.2) / 0.2, -1, 1)     # the tape is LONG
                      - 2.0 * max(burnt * crisp * (1.0 - relax), glare_frac * max(soft, 0.25))   # (silver tape)
                      + 0.4 * track
                      - (0.4 if vertical and anchor < 0.8 else 0.0)
-                     - 2.0 * float(np.clip((0.3 - step) / 0.2, 0, 1))   # not really brighter than what is around
-                     - (0.0 if flat is None else 1.5 * (1.0 - relax) * float(np.clip((0.8 - flat) / 0.2, 0, 1)))
+                     - 2.0 * _clip((0.3 - step) / 0.2, 0, 1)   # not really brighter than what is around
+                     - (0.0 if flat is None else 1.5 * (1.0 - relax) * _clip((0.8 - flat) / 0.2, 0, 1))
                      - (2.0 if on_limit > 0.5 else 0.0))          # lives on the floor/wall boundary
             feats = dict(sharp=round(sharp, 3), persp=round(persp, 2), anchor=round(anchor, 2),
                          elong=round(elong, 1), glare=round(glare_frac, 2), track=round(track, 2),
@@ -421,19 +601,20 @@ class TapeDetector:
             feats.update(extra, side=round(side, 2), vertical=float(vertical),
                          log_elong=round(math.log(max(elong, 1.0)), 3),
                          flat=None if flat is None else round(flat, 2), burnt=round(burnt, 2), low=round(low, 2),
-                         on_limit=round(on_limit, 2), top_row=int(ys.min()))
+                         on_limit=round(on_limit, 2), top_row=y_min)
             score = self._learned_score(hand, feats)
             if not math.isfinite(score):
                 continue          # a degenerate blob (e.g. one row): never let a NaN reach the pilot
             cands.append(Candidate(j, float(score), feats,
                                    max(cnts, key=cv2.contourArea) + np.array([[[x0, y0]]], np.int32) if cnts else None,
-                                   (ys, xs)))
+                                   (ys, xs), (rows, thick, cent, length, ax)))
         self._inherit_perspective(cands, parent_of)
         cands.sort(key=lambda k_: -k_.score)
+        laps.lap("score")
         # [P] does each of the best candidates move like the floor? (needs the car's motion: ground_motion.py)
         if self.motion_scorer is not None and cands:
             try:
-                self.motion_scorer(cands, cand, self.cam, top)
+                self.motion_scorer(cands, cand, self.cam._cam, top)
             except Exception as e:      # an extra cue must never stop the detection
                 print("ground motion error:", repr(e))
             for k_ in cands[:3]:
@@ -441,6 +622,7 @@ class TapeDetector:
                 if gm is not None and k_.feats.get("gm_trusted"):     # (only with a MEASURED car speed)
                     k_.score += -2.5 if gm < c.motion_veto else 0.4 if gm >= 0.8 else 0.0
             cands.sort(key=lambda k_: -k_.score)
+            laps.lap("ground_motion")
         self.last_cands = cands
 
         meas = LineMeasurement(False)
@@ -470,24 +652,34 @@ class TapeDetector:
             break
         if best is None:
             self.prev_mask = None
+            self._search_state(None, None, hypo)
+            laps.lap("select")
             self._quality(meas, loc, hsv, edges, glare, top, None, cands, None)
+            laps.lap("quality")
             meas.alternatives = self._alternatives(None, cands, set(), (H, W), hypo)
+            laps.lap("evidence")
             if hypo:
                 meas.hypothesis = "a line that starts at the top of the picture, not connected to the car: " \
                                   "hypothesis only"
             return meas
         self._remember_colour(best, cands, (H, W))
-        tape = (labels == best.label) if best.label < n else self._pieces[best.label]
+        if best.label < n:
+            tape = labels == best.label
+        else:
+            tape = np.zeros((H, W), bool)
+            tape[self._pieces[best.label]] = True
         # tracking memory: slightly dilated mask of the tape
         self.prev_mask = cv2.dilate(tape.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
         meas.tape_mask = tape
+        laps.lap("select")
         self._quality(meas, loc, hsv, edges, glare, top, tape, cands, best)
+        laps.lap("quality")
         meas.contours = [(cc.contour * (1 / s)).astype(np.int32) for cc in cands
                          if cc.score >= c.min_score and cc.contour is not None]
 
         # centre line: from the bottom of the tape upwards, one point per band of rows,
         # using the run of tape pixels closest to the previous point
-        ys, xs = np.nonzero(tape)
+        ys, xs = best.pix         # = np.nonzero(tape) ([P3] row-major: ys ascending, xs ascending within a row)
         pts = []
         prev = None
         y_hi, y_lo = ys.max(), ys.min()
@@ -495,9 +687,11 @@ class TapeDetector:
         for i in range(nb):
             r1 = y_hi - i * (y_hi - y_lo + 1) / nb
             r0 = y_hi - (i + 1) * (y_hi - y_lo + 1) / nb
-            sel = (ys <= r1) & (ys > r0)
-            if sel.sum() < 5:
+            # rows r0 < y <= r1 ([P3] a slice of the sorted rows instead of two comparisons of every pixel)
+            a_, b_ = np.searchsorted(ys, r0, side="right"), np.searchsorted(ys, r1, side="right")
+            if b_ - a_ < 5:
                 continue
+            sel = slice(a_, b_)
             xx = xs[sel]
             # split into runs (the zigzag can cross a band twice)
             order = np.sort(np.unique(xx))
@@ -514,7 +708,8 @@ class TapeDetector:
         meas.turn_ahead = False
         if pts:
             fx, fy = pts[-1]
-            rows_w = [np.ptp(xs[ys == r]) + 1 for r in range(int(fy), min(int(fy) + 15, H)) if (ys == r).any()]
+            row_lo = np.searchsorted(ys, np.arange(int(fy), min(int(fy) + 15, H) + 1)).tolist()
+            rows_w = [int(xs[b_ - 1] - xs[a_]) + 1 for a_, b_ in zip(row_lo[:-1], row_lo[1:]) if b_ > a_]
             w = float(np.median(rows_w)) if rows_w else 5.0
             r0, r1 = int(max(fy - 2 * w, top)), int(min(fy + w, H))
             c0, c1 = int(max(fx - 6 * w, 0)), int(min(fx + 6 * w, W))
@@ -556,7 +751,7 @@ class TapeDetector:
                     h = float(np.median(self.h_cam[-30:]))
                     if 0.02 < h < 2.0:
                         self.camera.height_m = h
-                        self.cam = self.camera.for_size(W, H)
+                        self.cam = _FrameCamera(self.camera.for_size(W, H))
                         meas.camera_height_m = h
 
         # metric values from the camera geometry
@@ -579,11 +774,13 @@ class TapeDetector:
                 meas.points_m = list(zip(X.tolist(), Z.tolist()))
 
         # trace the tape on the floor: corners, gaps, real end or just leaving the picture
+        laps.lap("centre_line")
         meas.gaps_m, meas.end_in_view, meas.path_m = [], None, None
         meas.width_m, meas.width_partial, meas.width_core, meas.width_view_deg = None, False, None, None
         if c.trace and meas.found:
             # [P2] (is the floor beyond the end of the tape visible?): brightness, floor and tape levels
-            self._bright = (L, float(np.median(bg[best.pix])), float(np.median(L[best.pix])))
+            by, bx = best.pix
+            self._bright = (L, float(np.median(bg[by, bx])), float(np.median(L[by, bx])))
             traced = self._trace_path(best, cands, W, H, top)
             if traced is not None:
                 path, meas.gaps_m, meas.end_in_view = traced
@@ -594,6 +791,7 @@ class TapeDetector:
                 meas.visible_until_m = float(path[:, 1].max())
                 meas.width_m, meas.width_partial, meas.width_core = self._cross_width(tape, L, path, top)
                 meas.width_view_deg = self._width_view_deg
+        laps.lap("trace")
 
         # [P] what else could be the line, and why this one was chosen
         meas.alternatives = self._alternatives(best, cands, getattr(self, "_used", set()), (H, W), hypo)
@@ -609,23 +807,64 @@ class TapeDetector:
             "margin": None if rival is None else round(best.score - rival.score, 2),
             "anchored": bool(f["low"] >= 0.6), "low": f["low"], "step": f["step"], "flat": f["flat"],
             "tracked": bool(f["track"] >= 0.3), "vanish_px": self._vanishing_point(tape, 1 / s),
+            "search": self.search,
         }
+        self._search_state(best, rival, hypo, meas)
 
         # horizon self-estimate: where the tape width would become zero
-        rows, thick, _, _, _ = self._profile(ys, xs)
+        rows, thick, _, _, _ = best.prof if best.prof is not None else self._profile(ys, xs)
         if len(rows) >= 5 and np.ptp(rows) > 0.25 * H:
             a, b = np.polyfit(rows, thick, 1)
             if a > 0.05:
                 v0 = -b / a
                 if -0.2 * H < v0 < ys.min():
                     self.h_est.append(float(v0))
+        laps.lap("evidence")
         return meas
 
     def _quality(self, meas, loc, hsv, edges, glare, top, tape, cands, best):
-        """[C2] image quality for the gaze controller: meas.clutter, meas.glare_frac (0..1), see image_quality.py."""
+        """[C2] image quality for the gaze controller: meas.clutter, meas.glare_frac (0..1), see image_quality.py.
+        [P3] Measured on the full searches; a frame searched only around the line (whose rivals were not scored)
+        keeps the numbers of the last full search, at most FULL_EVERY - 1 frames old (the gaze smooths them anyway)."""
         c = self.cfg
+        if self.search == "window" and getattr(self, "_last_quality", None) is not None:
+            meas.clutter, meas.glare_frac, meas.quality = self._last_quality
+            return
         meas.clutter, meas.glare_frac, meas.quality = measure_quality(loc, hsv[..., 1], edges, glare, top,
                                                                       c.contrast_min, c.s_max, tape, cands, best)
+        self._last_quality = (meas.clutter, meas.glare_frac, meas.quality)
+
+    # ------------------------------------------------------------------ round 5b [P3]: search window
+    def _search_window(self, labels, n, W, H):
+        """None = search the whole floor; else, per blob label, does it come near the tape of the last frame?
+
+        At 10 fps, 0.3 m/s, the tape moves a few pixels between two frames; the reflections, chair legs and
+        shoes elsewhere on the floor were found, split and scored again on every frame (in the simulator with
+        reflections: 17 blobs, half of the detector's time). So while the last frame's line was CLEAR - a strong
+        score, no rival close to it, not a "starts at the top" hypothesis - only the blobs that touch a window of
+        WINDOW_FRAC x the picture width around it are analysed (the tape itself, its pieces, a glow attached to it,
+        the next piece after a hole nearby, the leg after a corner: they touch it or lie close). The whole floor is
+        searched again every FULL_EVERY frames, as soon as anything is doubtful or the line is lost, and after a
+        big head move (Perception forgets the tracking mask). Off: Param vision_fast."""
+        st = getattr(self, "_search_st", None)
+        pm = self.prev_mask
+        if pm is None or st is None or not st["clear"] or st["age"] >= self.FULL_EVERY - 1 or pm.shape != (H, W):
+            return None
+        m = max(3, int(round(self.WINDOW_FRAC * W)))
+        win = cv2.dilate(pm.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_RECT, (2 * m + 1, 2 * m + 1)))
+        return np.bincount(labels[win > 0], minlength=n) > 0
+
+    def _search_state(self, best, rival, hypo, meas=None):
+        """[P3] After a frame: may the next one search only around this line? (see _search_window) Only a simple
+        line: no hole jumped, not ending inside the picture (the next piece of tape, after a hole or round a corner,
+        may lie farther than the window: the simulator's holes were taken for the end of the line)."""
+        c = self.cfg
+        age = 0 if self.search == "full" else getattr(self, "_search_st", {"age": 0})["age"] + 1
+        clear = (best is not None and not hypo and best.score >= c.min_score + self.CLEAR_LEAD
+                 and (rival is None or best.score - rival.score >= self.CLEAR_MARGIN)
+                 and meas is not None and not getattr(meas, "gaps_m", None) and not getattr(meas, "end_in_view", False)
+                 and not getattr(meas, "turn_ahead", False))
+        self._search_st = {"clear": bool(clear), "age": age}
 
     # ------------------------------------------------------------------ round 4 [P] helpers
     @staticmethod
@@ -679,9 +918,19 @@ class TapeDetector:
         self.prev_mask = None
 
     @staticmethod
-    def _gray_world(img, strength=0.8):
-        """Same white balance as preprocess.gray_world, done by OpenCV in uint8 (10x faster on the Pi)."""
-        means = np.array(cv2.mean(img)[:3]) + 1e-6
+    def _roi_row(top, H, H0, margin=None):
+        """[P3] First processed row (processing pixels): ROI_MARGIN rows above `top`, rounded down to a row that
+        starts on a whole camera row (300 of 480 rows: every 5th row = every 8th camera row)."""
+        margin = TapeDetector.ROI_MARGIN if margin is None else margin
+        step = H // math.gcd(int(H), int(H0))
+        r0 = max(0, int(top) - margin)
+        return (r0 // step) * step if step <= 24 else 0
+
+    @staticmethod
+    def _gray_world(img, strength=0.8, means=None):
+        """Same white balance as preprocess.gray_world, done by OpenCV in uint8 (10x faster on the Pi).
+        means: the B, G, R means to balance (default: those of img)."""
+        means = np.array(cv2.mean(img)[:3] if means is None else means[:3], float) + 1e-6
         gain = 1 + strength * (means.mean() / means - 1)
         return cv2.multiply(img, np.array([gain[0], gain[1], gain[2], 1.0]))
 
@@ -738,8 +987,9 @@ class TapeDetector:
         if rows.size < 25:
             return None
         rows = rows[::max(1, rows.size // 40)]
-        left = np.array([np.argmax(tape[r]) for r in rows], float)
-        right = np.array([tape.shape[1] - 1 - np.argmax(tape[r, ::-1]) for r in rows], float)
+        band = tape[rows]                                  # ([P3] the sampled rows at once)
+        left = np.argmax(band, axis=1).astype(float)
+        right = (tape.shape[1] - 1 - np.argmax(band[:, ::-1], axis=1)).astype(float)
         inner = (left > 2) & (right < tape.shape[1] - 3)
         if inner.sum() < 12:
             return None
@@ -806,8 +1056,8 @@ class TapeDetector:
         a painted line or a sticker has another colour), texture (tape is uniform), real width on the floor.
         (Masked means in the candidate's window: OpenCV does them in C, cheap on the Pi.)"""
         x0, y0, x1, y1 = win
-        ring8 = ring.astype(np.uint8)
-        if not ring8.any():
+        ring8 = ring.view(np.uint8)                       # ([P3] no copy: a bool array is bytes of 0 / 1)
+        if not ring.any():
             ring8 = 1 - mm
         bgr_in = cv2.mean(img[y0:y1, x0:x1], mask=mm)[:3]
         bgr_fl = cv2.mean(img[y0:y1, x0:x1], mask=ring8)[:3]
@@ -894,6 +1144,13 @@ class TapeDetector:
         d0 = evec[:, 1] if ev[1] > 1.5 * ev[0] else np.array([0.0, 1.0])
         if d0[1] < 0 or (abs(d0[1]) < 1e-3 and (near.mean(0) - start) @ d0 < 0):
             d0 = -d0
+        if abs(d0[1]) < 0.5:
+            # [P3] a band running sideways (more than 60 deg off the car's axis: the leg after a sharp corner, along
+            # the bottom of the picture): "ahead" by the sign of a tiny Z slope was a coin toss, and half the time
+            # the path pointed back the way the line does not go. Near -> far = from the end nearer the car.
+            proj = P @ d0
+            if math.hypot(*P[int(np.argmax(proj))]) < math.hypot(*P[int(np.argmin(proj))]):
+                d0 = -d0
         # Other candidates: pieces of tape after a hole must be SEPARATE blobs (not overlapping the best one);
         # a bigger blob that contains the best one (the best was cut out of it, e.g. a corner the row-by-row
         # trace could not follow) may extend it where it stops, if it is as crisp and glare-free.
@@ -974,7 +1231,7 @@ class TapeDetector:
             uv = self.cam.ground_to_pixel(Q[:, 0], Q[:, 1])
             ok = np.all(np.isfinite(uv), axis=1)
             u, v = np.round(uv[ok, 0]).astype(int), np.round(uv[ok, 1]).astype(int)
-            inside = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+            inside = (u >= 0) & (u < W) & (v >= getattr(self, "_r0", 0)) & (v < H)   # ([P3] processed rows only)
             if inside.sum() >= 4 and np.median(L[v[inside], u[inside]]) > thr:
                 return True
         return False
@@ -1024,28 +1281,39 @@ class TapeDetector:
         inner = [i for i in range(1, len(P) - 1)
                  if s_along[i] >= 0.4 * w1 and s_along[-1] - s_along[i] >= 0.4 * w1]
         need = max(2, (len(inner) + 1) // 2)
-        for i in inner:
+        # [P3] every cut projected in one call (the loop below usually stops after half of them)
+        idx = np.array(inner, int)
+        dd = P[idx + 1] - P[idx - 1] if len(inner) else np.zeros((0, 2))
+        nds = np.hypot(dd[:, 0], dd[:, 1])
+        normal = np.stack([-dd[:, 1], dd[:, 0]], 1) / np.maximum(nds, 1e-12)[:, None]
+        Qs = P[idx][:, None, :] + offs[None, :, None] * normal[:, None, :]
+        uvs = self.cam.ground_to_pixel(Qs[..., 0].ravel(), Qs[..., 1].ravel()).reshape(len(inner), offs.size, 2) \
+            if len(inner) else None
+        if len(inner):
+            # (the samples of every cut at once: rounded pixels, inside the floor part, on the tape, brightness)
+            fin = np.all(np.isfinite(uvs), axis=(1, 2))
+            U = np.round(np.nan_to_num(uvs[..., 0])).astype(int)
+            V_ = np.round(np.nan_to_num(uvs[..., 1])).astype(int)
+            INS = (U >= 1) & (U < W - 1) & (V_ >= max(top, 0) + 1) & (V_ < H - 1)
+            Uc, Vc = np.where(INS, U, 0), np.where(INS, V_, 0)
+            ONT = INS & tape[Vc, Uc]
+            LV = np.where(INS, L[Vc, Uc], 0).astype(np.float32)
+            n_in = INS.sum(1)
+        for n_i, i in enumerate(inner):
             if len(cuts) - sum(cuts) >= need:
                 break
-            d = P[i + 1] - P[i - 1]
-            nd = math.hypot(*d)
-            if nd < 1e-6:
+            if nds[n_i] < 1e-6:
                 continue
-            Q = P[i] + offs[:, None] * (np.array([-d[1], d[0]]) / nd)
-            uv = self.cam.ground_to_pixel(Q[:, 0], Q[:, 1])
-            if not np.all(np.isfinite(uv)):
+            if not fin[n_i]:
                 continue
-            u, v = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
-            inside = (u >= 1) & (u < W - 1) & (v >= max(top, 0) + 1) & (v < H - 1)
-            if inside.sum() < 10:
+            inside = INS[n_i]
+            if n_in[n_i] < 10:
                 continue
-            on_t = np.zeros(offs.size, bool)
-            on_t[inside] = tape[v[inside], u[inside]]
+            on_t = ONT[n_i]
             lo, hi = self._run(on_t, n_s, gap)
             if lo is None:
                 continue
-            lv = np.zeros(offs.size, np.float32)
-            lv[inside] = L[v[inside], u[inside]]
+            lv = LV[n_i]
             l_tape = float(np.median(lv[lo:hi + 1][on_t[lo:hi + 1]]))
             l_floor = float(np.percentile(lv[inside], 20))
             band = on_t | (inside & (lv >= 0.5 * (l_tape + l_floor)))
@@ -1099,6 +1367,8 @@ class TapeDetector:
         c = self.cfg
         p, d = np.asarray(p, float), np.asarray(d, float)
         pts, gaps, length, trail = [], [], 0.0, [p]
+        trail_xy, nt = np.empty((128, 2)), 1         # [P3] the trail as an array too (the U-turn test, every step)
+        trail_xy[0] = p
         cos_max_turn = math.cos(math.radians(75))
         vertex_at, vertex_len, vertex_why = None, 0.0, None   # [P2] right after the last sharp vertex taken
         leg_min = 3.0 * c.tape_width_m     # (times the walk scale) a zigzag leg, not a crease of a wide band
@@ -1113,26 +1383,36 @@ class TapeDetector:
             return pts, gaps, why
 
         tw = self._unit()
+        grid = None
         while length < c.path_max_m:
             k = getattr(self, "_walk", 1.0)
             q = p + c.step_w * tw * d
-            rel = pool - p
-            sel = (np.hypot(*(pool - q).T) < c.radius_w * tw) & (rel @ d > 0.2 * tw)
+            # [P3] only the pool points in the grid cells around q (a cell is the search radius): the same points,
+            # in the same order, as testing the whole pool (2500+ points, up to 80 steps per walk)
+            if grid is None or grid[0] is not pool:
+                grid = (pool, _PointGrid(pool, c.radius_w * tw))
+            sub = grid[1].near(q)
+            pts_near = pool[sub]
+            sel = (np.hypot(*(pts_near - q).T) < c.radius_w * tw) & ((pts_near - p) @ d > 0.2 * tw)
             why = None
-            if sel.sum() >= 3:
-                nxt = pool[sel].mean(0)
+            n_sel = np.count_nonzero(sel)
+            if n_sel >= 3:
+                nxt = pts_near[sel].sum(0) / n_sel          # (= .mean(0), bit for bit, without its overhead)
                 step = nxt - p
-                n = math.hypot(*step)
+                n = math.hypot(float(step[0]), float(step[1]))
                 if n < 0.16 * tw:
                     why = "no tape"
                 elif step @ d < cos_max_turn * n:
                     why = "turned back"
-                elif len(trail) > 4 and float(np.min(np.hypot(*(np.array(trail[:-3]) - nxt).T))) < 0.5 * tw:
+                elif len(trail) > 4 and float(np.min(np.hypot(*(trail_xy[:nt - 3] - nxt).T))) < 0.5 * tw:
                     why = "turned back"     # [P2] back onto its own track: a U-turn round the tip of a wide band
                 else:
                     p, d, length = nxt, step / n, length + n
                     pts.append(tuple(p))
                     trail.append(p)
+                    if nt == len(trail_xy):
+                        trail_xy = np.vstack([trail_xy, np.empty_like(trail_xy)])
+                    trail_xy[nt], nt = p, nt + 1
                     continue
             if extra is not None:   # the bigger blob around the best one continues here (a corner; [P2] also when
                 #                     the step came out too short or turned back: retry with it)
@@ -1154,6 +1434,9 @@ class TapeDetector:
                     p, length = entry, length + n
                     pts.append(tuple(p))
                     trail.append(p)
+                    if nt == len(trail_xy):
+                        trail_xy = np.vstack([trail_xy, np.empty_like(trail_xy)])
+                    trail_xy[nt], nt = p, nt + 1
                     continue
                 why = "no tape"
             # [P2] a sharp vertex of the same tape (zigzag)? Its exit leg is right next to the arrival leg
@@ -1176,6 +1459,7 @@ class TapeDetector:
             p = entry
             pts.append(tuple(p))
             trail = [p]
+            trail_xy[0], nt = p, 1
             vertex_at, vertex_len, vertex_why = len(pts), length, why
         return stop("far")
 
@@ -1190,26 +1474,41 @@ class TapeDetector:
         direction, the pool without the arrival leg - so the walk cannot come back along it) or None."""
         w = self.cfg.tape_width_m * k
         dist = np.hypot(*(pool - p).T)
-        ring = (dist > 0.9 * w) & (dist < 2.5 * w)
-        n_ring = int(np.count_nonzero(ring))
-        if n_ring < 8:
-            return None
         arrival = np.array(trail[-10:]) if len(trail) >= 3 else np.array([p - 4.0 * w * d, p])
-        on_arrival = self._dist_to_polyline(pool, arrival) < 1.0 * w     # (the walk may run off-centre)
-        exit_pts = pool[ring & ~on_arrival]
-        if len(exit_pts) < 8 or len(exit_pts) < 0.1 * n_ring:
-            return None
-        e = exit_pts.mean(0) - p
-        ne = math.hypot(*e)
-        if ne < 0.5 * w:
-            return None
-        e = e / ne
-        if e @ d > math.cos(math.radians(30)) or -(e @ d) > math.cos(math.radians(20)):
-            return None
-        lat = (exit_pts - p) @ np.array([-e[1], e[0]])
-        if np.percentile(lat, 90) - np.percentile(lat, 10) > 1.8 * w:
-            return None                   # a wide blob, not a tape leg
-        return exit_pts.mean(0), e, pool[~on_arrival]
+        # (the walk may run off-centre) [P3] measured only for the points that can be that close: the arrival leg
+        # lies within reach_ of p
+        reach_ = float(np.max(np.hypot(*(arrival - p).T))) + 1.0 * w
+        close_ = np.flatnonzero(dist <= reach_ + 1e-9)
+        on_arrival = np.zeros(len(pool), bool)
+        on_arrival[close_] = self._dist_to_polyline(pool[close_], arrival) < 1.0 * w
+        # [P3] the arrival direction is that of the last ~2 tape widths of the walk, not of its very last step: in
+        # the filled outer corner of a wide vertex the last step veers towards the corner (the whole tape is a
+        # candidate since the reflection-proof floor level; before, its middle was missing) and the exit leg then
+        # looked like "straight back". And the ring from 0.9 tape widths out; if what is left there is too wide,
+        # from 1.6 out (the corner fill lies close to the vertex, the exit leg goes on beyond).
+        back = next((q for q in reversed(trail) if math.hypot(*(p - q)) >= 2.0 * w), trail[0] if trail else p)
+        dl = np.asarray(p, float) - np.asarray(back, float)
+        nl = math.hypot(*dl)
+        d = dl / nl if nl > 0.5 * w else d
+        for inner in (0.9, 1.6):
+            ring = (dist > inner * w) & (dist < 2.5 * w)
+            n_ring = int(np.count_nonzero(ring))
+            if n_ring < 8:
+                return None
+            exit_pts = pool[ring & ~on_arrival]
+            if len(exit_pts) < 8 or len(exit_pts) < 0.1 * n_ring:
+                return None
+            e = exit_pts.mean(0) - p
+            ne = math.hypot(*e)
+            if ne < 0.5 * w:
+                return None
+            e = e / ne
+            if e @ d > math.cos(math.radians(30)) or -(e @ d) > math.cos(math.radians(20)):
+                return None
+            lat = (exit_pts - p) @ np.array([-e[1], e[0]])
+            if np.percentile(lat, 90) - np.percentile(lat, 10) <= 1.8 * w:
+                return exit_pts.mean(0), e, pool[~on_arrival]
+        return None                       # a wide blob, not a tape leg
 
     @staticmethod
     def _dist_to_polyline(X, T):

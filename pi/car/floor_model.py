@@ -66,6 +66,7 @@ class FloorLimit:
 
 class FloorModel:
     def __init__(self):
+        self.fast = False            # [P3] Param vision_fast (set by Perception): see image_boundary
         self._mem = deque()          # (ts, v relative to the geometric horizon, slope, conf)
         self._open_since = None      # since when the picture has looked like floor right up to the top
         self.last = None
@@ -78,10 +79,13 @@ class FloorModel:
 
     # ------------------------------------------------------------------ the picture's own evidence
     @staticmethod
-    def image_boundary(frame):
+    def image_boundary(frame, fast=False):
         """(row fraction 0..1 at the middle column, slope in row-fraction per column-fraction, quality 0..1,
         open_frac) from the picture alone, or (None, 0, 0, open_frac) when no floor limit is seen.
         open_frac = share of the strips in which the floor seems to go on to the top of the picture."""
+        if fast and frame.ndim == 3:
+            # [P3] brightness first, then shrunk: a third of the work (the same picture within one grey level)
+            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         small = cv2.resize(frame, (SMALL_W, SMALL_H), interpolation=cv2.INTER_AREA)
         g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32) if small.ndim == 3 else small.astype(np.float32)
         gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3) / 4.0
@@ -144,16 +148,20 @@ class FloorModel:
         if has.mean() < MIN_SUPPORT:
             return None, 0.0, 0.0, open_frac, dbg
         sel = np.nonzero(has)[0]
+        # robust line: every pair of supporting strips proposes a line, the one with the most strips near it wins
+        # (the first of equals). [P3] All pairs at once (66 pairs looped in Python were half of this function).
         best_fit, best_in = None, -1
-        for i in range(len(sel)):
-            for j in range(i + 1, len(sel)):
-                p, r = sel[i], sel[j]
-                sl = (ys[r] - ys[p]) / (xs[r] - xs[p])
-                if abs(sl) * SMALL_H / SMALL_W > MAX_SLOPE:
-                    continue
-                inl = has & (np.abs(ys - (ys[p] + sl * (xs - xs[p]))) < LINE_TOL)
-                if int(inl.sum()) > best_in:
-                    best_in, best_fit = int(inl.sum()), inl
+        ii, jj = np.triu_indices(len(sel), 1)
+        if ii.size:
+            p, r = sel[ii], sel[jj]
+            sl = (ys[r] - ys[p]) / (xs[r] - xs[p])
+            ok = np.abs(sl) * SMALL_H / SMALL_W <= MAX_SLOPE
+            inl = has[None, :] & (np.abs(ys[None, :] - (ys[p][:, None] + sl[:, None] * (xs[None, :] - xs[p][:, None])))
+                                  < LINE_TOL)
+            cnt = np.where(ok, inl.sum(1), -1)
+            k = int(np.argmax(cnt))
+            if cnt[k] > best_in:
+                best_in, best_fit = int(cnt[k]), inl[k]
         if best_fit is not None and best_in >= MIN_SUPPORT * N_STRIPS:
             sl, v0 = np.polyfit(xs[best_fit], ys[best_fit], 1)
             q = float(np.clip(best_in / N_STRIPS, 0, 1) * np.clip(np.median(s_best[best_fit]) / 0.8, 0.3, 1.0))
@@ -173,7 +181,7 @@ class FloorModel:
         trusted (calibration done)?"""
         h, w = frame.shape[:2]
         v_geom = float(cam.for_size(w, h).horizon_v())
-        v_img, slope, q, open_frac, dbg = self.image_boundary(frame)
+        v_img, slope, q, open_frac, dbg = self.image_boundary(frame, self.fast)
         self.debug = dbg
         now = ts if ts is not None else 0.0
         while self._mem and (now - self._mem[0][0] > MEMORY_S or now < self._mem[0][0]):

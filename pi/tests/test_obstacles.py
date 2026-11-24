@@ -127,7 +127,10 @@ def test_a_camera_only_obstacle_is_checked_by_raising_the_head(tmp_path):
     for i in range(5):                                                # floor echo: the sensor works, sees no obstacle
         _drive(core, t + 0.02 * i, sonic_cm=24.0, cam=cam)
     assert core._look is not None and core.auto_state == "checking"
-    assert core.tilt_t == pytest.approx(float(core.cfg["cam_center_tilt"]))
+    # [M] the head is raised to LEVEL (camera geometry), not to the servos' centre any more: with the kit's head the
+    # centre is 15 deg up and the sensor's beam passed over a low box 40 cm away
+    assert core.tilt_t == pytest.approx(core._level_head()[1])
+    assert core.tilt_t < float(core.cfg["line_tilt"])
     for i in range(60):                                               # head up: nothing straight ahead
         _drive(core, t + 0.1 + 0.02 * i, sonic_cm=150.0, cam=None)
     assert core._look is None and not core.blocked

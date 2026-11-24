@@ -1,0 +1,94 @@
+{
+  "group": "Simulator",
+  "order": 90,
+  "about": "Only with server.py --sim: choose the simulated track, floor and obstacles to try every setting without the car.",
+  "presets": [
+    {
+      "id": "sim_straight",
+      "name": "Sim: straight tape",
+      "description": "Simulator only (server.py --sim): 4 m of straight tape. Start here: Line view (L), wait for Ready, autopilot on. The car must stop at the end of the tape.",
+      "params": {
+        "sim_track": "straight",
+        "sim_obstacle_cm": 0
+      }
+    },
+    {
+      "id": "sim_s_curve",
+      "name": "Sim: S-bends",
+      "description": "Simulator only: gentle S-bends (20 cm either side, 1.6 m wavelength).",
+      "params": {
+        "sim_track": "s_curve",
+        "sim_obstacle_cm": 0
+      }
+    },
+    {
+      "id": "sim_corner",
+      "name": "Sim: 30 cm bend",
+      "description": "Simulator only: a 90 degree bend of 30 cm radius, the tightest bend the car follows without the sharp-corner manoeuvre.",
+      "params": {
+        "sim_track": "corner",
+        "sim_obstacle_cm": 0
+      }
+    },
+    {
+      "id": "sim_zigzag90",
+      "name": "Sim: sharp 90 deg corners",
+      "description": "Simulator only: two sharp 90 degree corners (no rounding): the sharp-corner manoeuvre and the head looking into the exit.",
+      "params": {
+        "sim_track": "zigzag90",
+        "sim_obstacle_cm": 0
+      }
+    },
+    {
+      "id": "sim_zigzag120",
+      "name": "Sim: very sharp 120 deg corners",
+      "description": "Simulator only: corners of 120 degrees (the tape comes back at 60 degrees): harder than anything on the real track.",
+      "params": {
+        "sim_track": "zigzag120",
+        "sim_obstacle_cm": 0
+      }
+    },
+    {
+      "id": "sim_holes",
+      "name": "Sim: holes in the tape",
+      "description": "Simulator only: a straight tape with 6, 12 and 16 cm missing pieces. The car must cross them and stop only at the real end.",
+      "params": {
+        "sim_track": "holes",
+        "sim_obstacle_cm": 0
+      }
+    },
+    {
+      "id": "sim_loop",
+      "name": "Sim: closed circuit",
+      "description": "Simulator only: a closed loop with two half circles and a chicane: lap after lap (race mode).",
+      "params": {
+        "sim_track": "loop",
+        "sim_obstacle_cm": 0
+      }
+    },
+    {
+      "id": "sim_box",
+      "name": "Sim: box on the track",
+      "description": "Simulator only: a cardboard box 60 cm ahead on the tape. The autopilot must slow down and wait; apply 'Sim: straight tape' (or set the obstacle back to 0) to take it away: it drives on.",
+      "params": {
+        "sim_obstacle_cm": 60
+      }
+    },
+    {
+      "id": "sim_matte",
+      "name": "Sim: matte floor (no reflections)",
+      "description": "Simulator only: no window / ceiling reflections, no walls: separates reflection problems from the rest.",
+      "params": {
+        "sim_reflections": false
+      }
+    },
+    {
+      "id": "sim_glossy",
+      "name": "Sim: glossy floor (reflections)",
+      "description": "Simulator only: windows and ceiling lights reflected by the floor, walls above it (the default).",
+      "params": {
+        "sim_reflections": true
+      }
+    }
+  ]
+}

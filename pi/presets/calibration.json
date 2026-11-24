@@ -1,0 +1,35 @@
+{
+  "group": "Calibration",
+  "order": 60,
+  "about": "What the smart calibration expects (camera, lens height, tape) and how it searches. They never overwrite a measurement: apply one, then run Calibrate camera. The result and its log (Download calibration log) tell what changed.",
+  "presets": [
+    {
+      "id": "cal_cm3_kit", "name": "Camera Module 3 / 8 cm / 3 cm tape", "short": "cm3-8cm",
+      "description": "The team's car: Camera Module 3 on the kit's head (lens about 8 cm above the floor), 3 cm silver tape. Adaptive head sweep, field of view from the sensor, relaxed retry on.",
+      "params": {"calib_expect_camera": "cm3", "calib_expect_height_cm": 8.0, "calib_expect_tape_cm": 3.0,
+                 "calib_sweep": "adaptive", "calib_fov_prior": "sensor", "calib_relaxed_retry": true}
+    },
+    {
+      "id": "cal_cm2_kit", "name": "Camera Module 2 / 8 cm / 3 cm tape", "short": "cm2-8cm",
+      "description": "If the camera is a Module 2 (62 deg in 640 x 480). The sensor's own report wins when the Pi camera gives one.",
+      "params": {"calib_expect_camera": "cm2", "calib_expect_height_cm": 8.0, "calib_expect_tape_cm": 3.0,
+                 "calib_sweep": "adaptive", "calib_fov_prior": "sensor", "calib_relaxed_retry": true}
+    },
+    {
+      "id": "cal_printed_b", "name": "Printed head B (lens ~18 cm)", "short": "head-b18",
+      "description": "The printed head on its mast (hardware/head_mount), Camera Module 3. Choose Head hardware = printed_B in Tuning > Geometry first (it fills the lever arms), then apply this and calibrate.",
+      "params": {"calib_expect_camera": "cm3", "calib_expect_height_cm": 18.0, "calib_expect_tape_cm": 3.0,
+                 "calib_sweep": "adaptive", "calib_fov_prior": "sensor", "calib_relaxed_retry": true}
+    },
+    {
+      "id": "cal_strict", "name": "Strict (no relaxed retry)", "short": "cal-strict",
+      "description": "Only results that pass the strict limits are saved (fit 1.5 px, width 8 %, quality 50). Compare with the default when a relaxed result looks doubtful.",
+      "params": {"calib_relaxed_retry": false}
+    },
+    {
+      "id": "cal_round4", "name": "Round-4 behaviour", "short": "cal-r4",
+      "description": "The calibration as in round 4: the 15 fixed head poses, the field of view only from the configured value (loose), no relaxed retry. To check that the new one does better on your track.",
+      "params": {"calib_sweep": "fixed", "calib_fov_prior": "free", "calib_relaxed_retry": false}
+    }
+  ]
+}
