@@ -269,6 +269,12 @@ class CarCore:
         # === [C1] init ===
         self.models = ModelBank()          # the following models (car/pilots.py), sharing one line map
         self.pilot = self.models.select(self.cfg)
+        # === [ATLAS] init: the engine (vision thread) and its pilot (this thread) share the odometry and the head ===
+        self.atlas = self.vision.perception.atlas
+        self.atlas.odo = self.models.map.odo
+        self.atlas.servo_hist = self.servo_hist
+        self.atlas.servo_now = lambda: (self.pan_t, self.tilt_t)
+        self.models.models["atlas"].engine = self.atlas
         # === [C2] init ===
         self.gaze = GazeController()     # autopilot moves the camera head (car/gaze.py)
         # === [T] init (smart tracking, car/tracking.py) ===
@@ -529,12 +535,18 @@ class CarCore:
             self._ready_since = now
         self.line_ready = self._ready_since is not None and now - self._ready_since >= READY_STEADY_S
 
+    def atlas_on(self):
+        """The ATLAS model is selected (its own vision and head control: car/atlas/)."""
+        return self.cfg["auto_model"] == "atlas"
+
     def set_autopilot(self, on):
         if on and self.mode != "auto":
             if self.estop:
                 self._event("blocked", "Reset the emergency stop first.", "warn")
                 return
-            if not self.line_ready:
+            if self.models.owns(self.pilot):
+                self.pilot = self.models.select(self.cfg)        # (the model chosen now, before it is reset)
+            if not self.line_ready and not self.atlas_on():      # (ATLAS looks for the line itself, head included)
                 # [E] at power-up the head rests at 90 / 90 (looking at the walls), the usual reason. Round 5: the
                 # autopilot then moves the head to the Line view itself and starts as soon as the line is steady
                 # (within ARM_S), instead of refusing and asking for L.
@@ -556,7 +568,7 @@ class CarCore:
             self.mode = "auto"
             self.sound.sfx("autopilot_on")
             self._event("auto", "Autopilot engaged.")
-            if self.cfg["vision_mode"] == "simple":
+            if self.cfg["vision_mode"] == "simple" and not self.atlas_on():
                 self._event("auto", "Simple detector: the following models, line map, speed plan and gaze are NOT "
                                     "used (old PID). Choose the 'tape' detector in Tuning > Vision.", "warn")
             # === [D] hook: session starts ===
@@ -650,7 +662,7 @@ class CarCore:
             # === [M] a manoeuvre (go around an obstacle / join a line) drives instead of the following model ===
             res = self.vision.result
             fresh = res if now - res.ts < RESULT_MAX_AGE_S and res.frame_id >= 0 else None
-            if cfg["vision_mode"] != "simple" and self.models.owns(self.pilot):
+            if (cfg["vision_mode"] != "simple" or self.atlas_on()) and self.models.owns(self.pilot):
                 self.pilot = self.models.select(cfg, now, getattr(self, "vodo", None))   # (feeds the odometry too)
             self.obstacle = self._obstacle_view(now, fresh)
             out = self.maneuvers.update(now, dt, fresh)
@@ -669,7 +681,7 @@ class CarCore:
             # The metric detectors (tape, birdseye) drive with the path follower; only "simple" uses the PID.
             # (Before: only "birdseye" got the path follower, so the default "tape" detector ran the old PID,
             # without speed plan, line memory or latency compensation.)
-            pilot = self.ctrl if cfg["vision_mode"] == "simple" else self.pilot
+            pilot = self.ctrl if cfg["vision_mode"] == "simple" and not self.atlas_on() else self.pilot
             # === [C1] hook: choose the following model (pilot) ===
             # (Param auto_model; switching while driving keeps the map and the speed. A pilot put in by hand, e.g. a
             # test double, is left alone.)
@@ -679,7 +691,8 @@ class CarCore:
                 self._watch_obstacles(now, fresh)
             else:
                 self._look_step(now)
-            self.gaze.limit_speed(pilot, cfg)      # [C2] slower in the close-up (glare) view; min with the obstacle limit
+            if not self.atlas_on():
+                self.gaze.limit_speed(pilot, cfg)      # [C2] slower in the close-up (glare) view; min with the obstacle limit
             # while the head is raised the camera does not see the line: wait, steering kept
             out = pilot.update(fresh, cfg, now, dt, nitro) if self._look is None else \
                 AutoOutput(self.steer, 0.0, "checking", plan={})
@@ -770,7 +783,14 @@ class CarCore:
         # === [C] hook: the self-test moves the head / kicks the motors (manual mode only) ===
         self.selftest.tick(now)
         # === [C2] hook: in auto mode the gaze controller sets pan_t / tilt_t here ===
-        self.gaze.step(self, now, dt)
+        if not self.atlas_on():
+            self.gaze.step(self, now, dt)
+        elif self.mode == "auto" and not self.maneuvers.active and self._look is None and not self.estop:
+            # [ATLAS] the pilot owns the head while it drives: it looks where its floor map needs it (atlas/gaze.py)
+            ht = getattr(self.pilot, "head_target", None)
+            if ht is not None:
+                self.pan_t, self.tilt_t = float(ht[0]), float(ht[1])
+                self._clamp_cam()
         # === [T] hook: head requests of the tracking layer (fallback; a gaze that sets `obeys_requests` does it) ===
         apply_head_request(self, now)
         # === [M] hook: a running manoeuvre aims the head itself ===

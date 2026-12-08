@@ -18,6 +18,8 @@ import math
 import cv2
 import numpy as np
 
+from .atlas import views as atlas_views
+from .atlas.engine import AtlasEngine
 from .camera_pose import camera_for_pose, reference_pose
 from .cpu_timing import Laps
 from .floor_model import FloorModel
@@ -163,6 +165,8 @@ class Perception:
         self.ground_motion = GroundMotion()
         self.motion = None           # ground_motion.MotionHistory, set and fed by core (None: no motion check)
         self.calib_draw = None       # calib_draw(img, res): calibration overlay on the camera views
+        # [ATLAS] the December 2026 model: its own vision + floor map (car/atlas/); used when auto_model == "atlas"
+        self.atlas = AtlasEngine(cfg)
 
     # -- camera geometry ---------------------------------------------------------------
     def frame_pose(self, ts):
@@ -326,7 +330,11 @@ class Perception:
         # [P] where the floor ends in this frame (geometry + the picture + memory): shared by every detector
         fl = self.floor_limit = self._floor_limit(frame, cam, ts)
         laps.lap("floor_model")
-        if mode == "simple":
+        if self.atlas_on():
+            snap = self.atlas.process(frame, ts, cam, None if fl is None or fl.v <= 0 else fl.v, now=ts)
+            res = atlas_views.to_result(snap, ts, frame_id, cam, float(self.cfg["min_line_cm"]) / 100.0)
+            laps.add({k: v for k, v in snap.ms.items()}, "atlas.")
+        elif mode == "simple":
             res = self.simple.process(frame, self.cfg, ts, frame_id,
                                       floor_limit=None if fl is None or fl.v <= 0 else
                                       (fl.v / h + self.SIMPLE_LIMIT_MARGIN, fl.slope))
@@ -562,7 +570,21 @@ class Perception:
         cam = res.debug.get("cam") if res is not None and res.debug else None
         return cam.for_size(w, h) if cam is not None else self.camera_model(w, h)
 
+    def atlas_on(self):
+        try:
+            return self.cfg["auto_model"] == "atlas"
+        except KeyError:
+            return False
+
     def _render(self, view, frame, res):
+        if res.debug.get("atlas") is not None:
+            if view == "raw":
+                return frame
+            if view == "overlay":
+                return atlas_views.overlay(frame, res, self.atlas)
+            if view == "mask":
+                return atlas_views.mask(res, self.atlas)
+            return atlas_views.topview(res, self.atlas) if self.cfg["atlas_views"] else atlas_views.mask(res, self.atlas)
         if not res.metric:
             if view == "raw":
                 return frame

@@ -6,10 +6,13 @@
 """
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import shutil
+import subprocess
 import time
+import traceback
 from contextlib import asynccontextmanager
 
 import uvicorn
@@ -24,13 +27,53 @@ from car.hardware import Hardware, NullHardware
 HERE = os.path.dirname(os.path.abspath(__file__))
 core: CarCore = None
 STATE_HZ = 20
+STARTED = time.time()
+
+
+def _version():
+    """What software this car runs: the git commit (+ "-dirty" with local edits) and the newest console file's time.
+    The console compares it on every reconnect: a different value means the page is old and should be reloaded."""
+    commit = "unknown"
+    try:
+        out = subprocess.run(["git", "-C", HERE, "describe", "--always", "--dirty", "--abbrev=7"],
+                             capture_output=True, text=True, timeout=2)
+        if out.returncode == 0 and out.stdout.strip():
+            commit = out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    web = os.path.join(HERE, "web")
+    try:
+        stamp = max(int(os.path.getmtime(os.path.join(web, f))) for f in os.listdir(web))
+    except (OSError, ValueError):
+        stamp = 0
+    return f"{commit}+{stamp}"
+
+
+VERSION = _version()
+
+
+def _cpu_temp_c():
+    """The SoC temperature in degC (Raspberry Pi / Linux), None elsewhere. The Pi slows itself down from ~80 degC."""
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
+            return round(int(f.read().strip()) / 1000.0, 1)
+    except (OSError, ValueError):
+        return None
 
 
 @asynccontextmanager
 async def lifespan(app):
     core.start()
     yield
-    core.shutdown()
+    try:
+        core.shutdown()
+    except Exception:           # a failing part must not leave the motors running or the settings unsaved
+        traceback.print_exc()
+        for fn in (lambda: core.hw.stop(), lambda: core.cfg.save(), lambda: core.hw.close()):
+            try:
+                fn()
+            except Exception as e:
+                print("shutdown:", repr(e))
 
 
 app = FastAPI(lifespan=lifespan, title="Smart Car Console")
@@ -68,9 +111,16 @@ def _dumps(obj):
 @app.websocket("/ws")
 async def ws(sock: WebSocket):
     await sock.accept()
+    prev, driving = core.driver, core.mode == "auto"
     cid = core.client_connected()
+    if driving and prev is not None and prev in core.clients:
+        # A console opened while the autopilot drives (a phone joining mid-run) watches: it must not silently take
+        # the car from the one running the test. "Drive from here" takes control; STOP works from any console.
+        core.driver = prev
     try:
-        await sock.send_text(_dumps(core.hello(cid)))
+        hello = core.hello(cid)
+        hello["server"] = {"version": VERSION, "started": round(STARTED)}
+        await sock.send_text(_dumps(hello))
     except Exception:
         core.client_disconnected(cid)
         return
@@ -99,7 +149,7 @@ async def ws(sock: WebSocket):
         while True:
             try:
                 msg = json.loads(await sock.receive_text())
-            except ValueError:
+            except (ValueError, KeyError):      # not JSON, or a binary frame (no "text"): ignore it
                 continue
             if not isinstance(msg, dict):
                 continue
@@ -110,12 +160,46 @@ async def ws(sock: WebSocket):
                     core.last_client = time.time()
                     core._event("driver", f"Console {cid} took control.")
                 continue
-            core.handle(msg, cid)
+            try:
+                core.handle(msg, cid)
+            except Exception as e:
+                # One bad message (or a bug behind it) must not drop the connection: that would stop the car
+                # ("connection lost") and hide the error. Report it in the console instead.
+                traceback.print_exc()
+                try:
+                    core._event("error", f"The car could not do '{msg.get('t')}': {e!r}", "warn")
+                except Exception:
+                    pass
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         task.cancel()
         core.client_disconnected(cid)
+
+
+# -- health / status: one small JSON for a quick check from a phone or a script (curl http://car:8000/api/health)
+@app.get("/api/health")
+@app.get("/api/status")
+def health():
+    res = getattr(core.vision, "result", None)
+    fps, lat = round(float(core.vision.fps), 1), round(float(core.vision.latency_ms))
+    try:
+        load = [round(x, 2) for x in os.getloadavg()]
+    except (OSError, AttributeError):
+        load = None
+    cfg = core.cfg
+    return JSONResponse({
+        "ok": True, "version": VERSION, "uptime_s": round(time.time() - STARTED),
+        "mode": core.mode, "estop": core.estop, "auto_state": getattr(core, "auto_state", None),
+        "model": cfg["auto_model"], "safety": cfg["auto_safety"],
+        "line_detector": None if cfg["auto_model"] == "atlas" else cfg["vision_mode"],
+        "vision": {"fps": fps, "latency_ms": lat, "proc_ms": round(float(core.vision.proc_ms), 1),
+                   "slow": fps < 8 or lat > 150, "line_found": bool(getattr(res, "found", False))},
+        "camera": core.camera.backend, "camera_error": core.camera.error,
+        "clients": len(core.clients), "driver": core.driver,
+        "cpu_temp_c": _cpu_temp_c(), "load": load,
+        "active_preset": (core.active_preset or {}).get("name") if getattr(core, "active_preset", None) else None,
+    }, headers={"Cache-Control": "no-store"})
 
 
 # -- autopilot sessions (car/session_log.py) ---------------------------------------------------------
@@ -263,7 +347,10 @@ def main():
     if args.https:
         ssl = {"ssl_keyfile": os.path.join(HERE, "certs", "key.pem"),
                "ssl_certfile": os.path.join(HERE, "certs", "cert.pem")}
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", **ssl)
+    # The camera streams never end by themselves: without a time limit Ctrl+C (or systemd) would wait for every open
+    # browser tab before the car is stopped and the settings saved.
+    extra = {"timeout_graceful_shutdown": 3} if "timeout_graceful_shutdown" in inspect.signature(uvicorn.Config).parameters else {}
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", **ssl, **extra)
 
 
 if __name__ == "__main__":

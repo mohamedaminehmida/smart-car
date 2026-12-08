@@ -150,6 +150,7 @@ body.offline .status { opacity: .5; }
   .layout .card { order: 50; }
   .layout .vision { order: 1; grid-column: 1 / -1; }
   .layout .drive { order: 2; }
+  .layout .simple { order: 2; }
   .layout .telemetry { order: 3; }
   .layout .sessions { order: 4; }
   .layout .planner { order: 5; }
@@ -157,7 +158,7 @@ body.offline .status { opacity: .5; }
   .layout .fx { order: 7; }
   .layout .tune { order: 8; grid-column: 1 / -1; }
   .layout .telemetry, .layout .planner { align-self: start; }
-  #pFps, #pLat, #btnHelp, #pCam.ok { display: none; }   /* keep the header on one line (Controls: "?" key) */
+  #btnHelp, #pCam.ok { display: none; }   /* keep the header on one line (Controls: "?" key) */
   .st { padding: 4px 9px; }
   .layout .gauges { grid-template-columns: 1fr 1fr; }
   .layout .gauge.wide { grid-column: span 2; }
@@ -173,7 +174,7 @@ body.offline .status { opacity: .5; }
   .st { padding: 4px 10px; flex: none; }
   .st-mode { min-width: 96px; }
   .pills { flex: 1; min-width: 0; overflow: hidden; flex-wrap: nowrap; }
-  #pFps, #pLat, #pPad { display: none; }
+  #pPad { display: none; }
   .spacer { display: none; }
   #btnHelp { display: none; }
   .estop { padding: 7px 18px; margin-left: auto; }
@@ -646,3 +647,90 @@ button.chip:hover { filter: brightness(1.25); }
 .man-status.run { border-color: var(--cyan); color: var(--cyan); }
 .man-status.ok { color: var(--green); }
 .man-status.bad { color: var(--red); border-color: #4c2430; }
+
+/* ===== Simple settings card, expert switch, ATLAS notes (web/simple.js) =====
+   body.expert shows the .x-expert elements; body.atlas greys what ATLAS ignores (.na-atlas) and shows .atlas-note. */
+body:not(.expert) .x-expert { display: none !important; }
+.atlas-note { display: none; margin: 4px 0 8px; font-size: 11.5px; line-height: 1.4; color: var(--amber);
+  padding: 5px 8px; border-left: 2px solid var(--amber); background: #2a211055; border-radius: 0 6px 6px 0; }
+.atlas-note b { color: var(--text); font-weight: 600; }
+body.atlas .atlas-note { display: block; }
+body.atlas .na-atlas, body.atlas .na-atlas-box > :not(.atlas-note), body.atlas #apCruise { opacity: .38; pointer-events: none; }
+body.atlas .trow.na-atlas { opacity: .55; pointer-events: auto; }
+body.atlas .trow.na-atlas .atlas-note { margin: 4px 0 0; }
+.tune .atlas-note { margin-top: 12px; }
+.st[data-state="ok"]#stVision b { color: var(--text); }
+.pid-warn { margin: 6px 0 8px; padding: 7px 9px; border-radius: 8px; border: 1px solid #6b5220; background: #2a2110;
+  color: var(--amber); font-size: 12px; line-height: 1.4; }
+
+.xswitch { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); cursor: pointer; user-select: none; }
+.xswitch input { position: absolute; opacity: 0; pointer-events: none; }
+.xswitch .sw { width: 34px; height: 20px; flex: none; border-radius: 99px; background: #26324d; position: relative; transition: background .15s; }
+.xswitch .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: #9fb0d4; transition: left .15s; }
+.xswitch input:checked + .sw { background: var(--cyan); }
+.xswitch input:checked + .sw::after { left: 17px; background: #06101c; }
+.xswitch input:checked ~ span:last-child { color: var(--cyan); }
+.xswitch input:focus-visible + .sw { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
+.simple.offline > :not(.card-head):not(.sp-offline):not(.sp-update) { opacity: .45; pointer-events: none; }
+.sp-offline, .sp-update { margin: 0 0 10px; padding: 7px 10px; border-radius: 8px; font-size: 12.5px; }
+.sp-offline { background: #2a2110; border: 1px solid #6b5220; color: #ffe2b0; }
+.sp-update { background: #0f2238; border: 1px solid #24406a; color: var(--text); }
+.sp-doing { display: flex; gap: 9px; align-items: flex-start; padding: 8px 10px; margin-bottom: 12px; border-radius: 10px;
+  background: var(--well); border: 1px solid var(--line); font-size: 12.5px; line-height: 1.4; min-height: 38px; }
+.sp-doing i { width: 9px; height: 9px; margin-top: 4px; border-radius: 50%; background: #475069; flex: none; }
+.sp-doing[data-level="ok"] i { background: var(--green); }
+.sp-doing[data-level="warn"] { border-color: #6b5220; }
+.sp-doing[data-level="warn"] i { background: var(--amber); }
+.sp-doing[data-level="bad"] { border-color: #5a2630; }
+.sp-doing[data-level="bad"] i { background: var(--red); }
+.sp-lbl { font-size: 12px; color: var(--muted); font-weight: 600; }
+.sp-brain { display: grid; gap: 6px; margin-bottom: 12px; }
+.seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; padding: 3px; border-radius: 10px; background: var(--well); border: 1px solid var(--line); }
+.seg button { display: grid; gap: 1px; padding: 7px 8px; border-radius: 7px; color: var(--muted); text-align: center; min-height: 40px; }
+.seg button b { font-size: 13.5px; font-weight: 650; }
+.seg button small { font-size: 11px; color: var(--faint); }
+.seg button:hover { background: #18233a; }
+.seg button[aria-pressed="true"] { background: #1b2a47; color: var(--text); box-shadow: inset 0 0 0 1px var(--cyan); }
+.seg button[aria-pressed="true"] small { color: var(--cyan); }
+.seg button.locked:not([aria-pressed="true"]) { opacity: .45; cursor: not-allowed; }
+.seg.small button { min-height: 30px; padding: 4px 8px; font-size: 12px; }
+.sp-classic { margin: -4px 0 10px; }
+.sp-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 34px; font-size: 13px; color: var(--muted); }
+.sp-row select { background: var(--well); color: var(--text); border: 1px solid var(--line2); border-radius: 7px; padding: 5px 8px; font: inherit; font-size: 13px; }
+.sp-row select:disabled { opacity: .45; }
+.sp-row input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--cyan); flex: none; }
+.sp-row .seg { flex: 0 1 230px; }
+.sp-cap { margin: 2px 0 0; font-size: 11.5px; line-height: 1.4; color: var(--faint); }
+.sp-cap.warn { color: var(--amber); }
+.sp-knob { margin-bottom: 12px; }
+.sp-knob-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 13.5px; }
+.sp-knob-head span { color: var(--text); font-weight: 600; }
+.sp-knob-head output { font: 600 13px var(--mono); color: var(--cyan); white-space: nowrap; }
+.sp-knob input[type=range] { margin: 8px 0 2px; }
+.sp-knob input[type=range]:disabled { opacity: .4; }
+.sp-scale { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: -2px; }
+.sp-toggles { border-top: 1px solid var(--line); padding-top: 6px; margin-bottom: 10px; }
+.simple:not(.is-atlas) .atlas-only, .simple.is-atlas .classic-only { display: none; }
+.sp-styles { border-top: 1px solid var(--line); padding-top: 10px; }
+.sp-styles-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+.sp-link { color: var(--amber); font-size: 12px; text-decoration: underline; text-underline-offset: 3px; padding: 2px 0; }
+.sp-link:hover { color: #ffd08a; }
+.pid-warn .sp-link { margin-left: 4px; }
+.sp-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.sp-chip { min-height: 34px; padding: 5px 12px; border-radius: 99px; border: 1px solid var(--line); background: var(--well);
+  color: var(--text); font-size: 12.5px; font-weight: 500; transition: background .12s, border-color .12s; }
+.sp-chip:hover:not(:disabled) { background: #18233a; border-color: var(--line2); }
+.sp-chip.on { border-color: var(--cyan); background: #0f2238; color: var(--cyan); font-weight: 650; }
+.sp-chip.on.mod { border-style: dashed; }
+.sp-chip.on.mod::after { content: " *"; }
+.sp-chip.same { border-color: #2c4270; }
+.sp-chip:disabled { opacity: .5; cursor: not-allowed; }
+#spStyleDesc { margin-top: 8px; min-height: 2.8em; }
+@media (max-width: 760px) {
+  .sp-chip { min-height: 38px; padding: 6px 14px; }
+  .sp-row { min-height: 40px; }
+  .sp-row .seg { flex-basis: 200px; }
+}
+/* phone: a slow vision (the hidden cause of bad runs) jumps next to the mode, where it is seen without scrolling */
+@media (max-width: 760px) { .st-mode { order: -2; } #stVision[data-state="warn"] { order: -1; } }

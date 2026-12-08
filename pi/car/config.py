@@ -292,9 +292,12 @@ PARAMS = [
     Param("end_of_line_cm", 40, "Autopilot", "Stop when the line ends within (cm)", 15, 80, 1, "int"),
     # === [C1] autopilot models & safety/speed knob: new Params go below this line ===
     Param("auto_model", "hybrid", "Autopilot", "Following model", kind="choice",
-          choices=("hybrid", "predictive", "stanley", "pursuit", "cautious"),
-          hint="How the autopilot follows the line (all share the same memory of the line, and can be switched while "
-               "driving). hybrid = predictive steering, pure pursuit in sharp corners (best in the simulator). "
+          choices=("atlas", "hybrid", "predictive", "stanley", "pursuit", "cautious"),
+          hint="How the autopilot follows the line. atlas = EXPERIMENTAL December 2026 model (not reliable yet in the "
+               "simulator, see pi/car/atlas/README.md): its own fast tape vision, a "
+               "floor map that fuses every view (camera looking near, far, into bends), it moves the camera itself; "
+               "only needs Safety, Top speed and Slowest speed (see pi/car/atlas/README.md). The others are the "
+               "earlier models (they use the 'Line detector' setting and can be switched while driving): hybrid = predictive steering, pure pursuit in sharp corners (best in the simulator). "
                "predictive = tries ~100 steering plans (and 3 speeds) over the next 40 cm and drives the best. "
                "stanley = corrects the front axle's distance and angle to the line. pursuit = the previous autopilot. "
                "cautious = slow, stops and looks when unsure (very bad lighting)."),
@@ -303,6 +306,24 @@ PARAMS = [
                "cruise and bends, earlier braking, stricter about what counts as the line, shorter driving on memory. "
                "Towards 0: faster (up to 1.3 x the cruise speed) and more trusting. See README for the full table."),
     # === [C1] end ===
+    # === [ATLAS] the consolidated model (December 2026, car/atlas/): new Params go below this line ===
+    Param("atlas_max_speed", 40, "Atlas", "Top speed (% of motor power)", 15, 100, 1, "int",
+          hint="The fastest the ATLAS autopilot may drive, on a straight it knows well. Bends, a line it is not sure "
+               "of and the Safety knob make it drive slower."),
+    Param("atlas_min_speed", 22, "Atlas", "Slowest speed (% of motor power)", 12, 60, 1, "int",
+          hint="Below this the motors stall on our floor. When ATLAS would need to go slower than this to stay safe, "
+               "it stops for a moment, looks, and goes on."),
+    Param("atlas_head", True, "Atlas", "ATLAS moves the camera by itself", kind="bool",
+          hint="On: the autopilot points the camera where its floor map needs it (near for precision, far to see "
+               "bends early, sideways into bends, a sweep when the line is lost). Off: the camera stays where it is."),
+    Param("atlas_look_up_s", 0.0, "Atlas", "Look up every (s, 0 = never)", 0.0, 30.0, 0.5,
+          hint="Every so many seconds ATLAS raises the camera for a moment (obstacles, signs), when the line ahead "
+               "is known well enough to drive on memory meanwhile. 0 = never (the obstacle / sign logic is not "
+               "linked yet)."),
+    Param("atlas_views", True, "Atlas", "Show the floor map in the 'pipeline' view", kind="bool",
+          hint="The 'pipeline' view shows ATLAS's memory of the floor (top view): bright = tape evidence, green = the "
+               "line it follows, red = predicted beyond what was seen."),
+    # === [ATLAS] end ===
     # === [T] smart tracking (round 4): speed modes, line hypotheses, lost-line recovery, sharp turns ===
     Param("drive_profile", "normal", "Autopilot", "Speed mode", kind="choice", choices=("guide", "normal", "race"),
           hint="guide = guiding a person on foot: the recommended walking pace below, gentle acceleration and braking, smooth stops. normal = Autopilot cruise with the Safety / speed knob. race = as fast as the physics allows (bends, braking distance, what the camera sees, detection confidence); the Safety / speed knob still scales it."),
@@ -478,7 +499,7 @@ SPEC = {p.key: p for p in PARAMS}
 
 # Settings are saved with every key, so a new default would never reach a car that already saved the old one.
 # When a default changes meaning, add its key here: it is dropped from files saved by an older version.
-CONFIG_VERSION = 7
+CONFIG_VERSION = 8
 MIGRATIONS = {
     4: ("cam_center_pan", "cam_center_tilt"),               # camera rest position is the servos' own 90/90 again
     2: ("vision_mode", "steer_slew", "gain_speed_comp"),   # tape detector became the default; steering rework

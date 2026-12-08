@@ -1,0 +1,43 @@
+{
+  "group": "ATLAS driving style",
+  "order": 5,
+  "about": "Ready-made settings for the ATLAS autopilot only (Safety, Top speed, Slowest speed, camera). One click; 'Back to my settings' puts your own values back. Balanced = the shipped defaults: run it first as the reference.",
+  "presets": [
+    {
+      "id": "atlas_guide", "name": "Guide a person", "short": "a-guide",
+      "description": "Walking pace for a person following the car: very careful, low top speed, gentle. Watch that it never stalls in bends.",
+      "params": {"auto_model": "atlas", "auto_safety": 85, "atlas_max_speed": 28, "atlas_min_speed": 20,
+                 "atlas_head": true, "atlas_look_up_s": 0.0}
+    },
+    {
+      "id": "atlas_careful", "name": "Careful", "short": "a-careful",
+      "description": "Slower and stricter than Balanced: brakes earlier, trusts the line less. For a new track, bad light or reflections.",
+      "params": {"auto_model": "atlas", "auto_safety": 70, "atlas_max_speed": 32, "atlas_min_speed": 20,
+                 "atlas_head": true, "atlas_look_up_s": 0.0}
+    },
+    {
+      "id": "atlas_balanced", "name": "Balanced", "short": "a-balanced",
+      "description": "The shipped ATLAS settings (safety 50, top 40 %, slowest 22 %, camera moves by itself). The reference to compare the others with.",
+      "params": {"auto_model": "atlas", "auto_safety": 50, "atlas_max_speed": 40, "atlas_min_speed": 22,
+                 "atlas_head": true, "atlas_look_up_s": 0.0}
+    },
+    {
+      "id": "atlas_fast", "name": "Fast", "short": "a-fast",
+      "description": "Bolder and quicker on straights (top 60 %). Use it once Balanced runs cleanly; watch the offset in bends and the stops.",
+      "params": {"auto_model": "atlas", "auto_safety": 35, "atlas_max_speed": 60, "atlas_min_speed": 24,
+                 "atlas_head": true, "atlas_look_up_s": 0.0}
+    },
+    {
+      "id": "atlas_race", "name": "Race", "short": "a-race",
+      "description": "Bold, 100 % top speed: as fast as the bends and what the camera sees allow. Only on a known track, with someone near the STOP button.",
+      "params": {"auto_model": "atlas", "auto_safety": 15, "atlas_max_speed": 100, "atlas_min_speed": 26,
+                 "atlas_head": true, "atlas_look_up_s": 0.0}
+    },
+    {
+      "id": "atlas_fixed", "name": "Camera fixed", "short": "a-fixed",
+      "description": "ATLAS drives but never moves the camera (careful speeds). Tells whether a problem comes from the head movements or not.",
+      "params": {"auto_model": "atlas", "auto_safety": 65, "atlas_max_speed": 32, "atlas_min_speed": 22,
+                 "atlas_head": false, "atlas_look_up_s": 0.0}
+    }
+  ]
+}

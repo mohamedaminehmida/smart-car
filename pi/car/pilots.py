@@ -35,7 +35,8 @@ from .linemap import LineMap, arc, tangents, to_frame
 from .safety import CfgView, safety_profile
 from .tracking import attach
 
-MODEL_NAMES = ("hybrid", "predictive", "stanley", "pursuit", "cautious")
+MODEL_NAMES = ("atlas", "hybrid", "predictive", "stanley", "pursuit", "cautious")
+CLASSIC_MODELS = tuple(n for n in MODEL_NAMES if n != "atlas")   # atlas has its own engine: tests/test_atlas.py
 DEFAULT_MODEL = "hybrid"
 
 
@@ -797,8 +798,10 @@ class CautiousModel(MapPilot):
         return AutoOutput(steer, v_pct, "memory" if memory else "follow", plan=plan)
 
 
+from .atlas.pilot import AtlasPilot  # noqa: E402  (the December 2026 model: its own vision, map and head control)
+
 MODELS = {"pursuit": PursuitModel, "stanley": StanleyModel, "predictive": PredictiveModel,
-          "cautious": CautiousModel, "hybrid": HybridModel}
+          "cautious": CautiousModel, "hybrid": HybridModel, "atlas": AtlasPilot}
 
 
 # =====================================================================================================================

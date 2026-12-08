@@ -130,16 +130,21 @@ const esc = (x) => String(x).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 let tuneOpen = {};
 try { tuneOpen = JSON.parse(localStorage.getItem("tuneOpen") || "{}") || {}; } catch (e) {}
 let tuneFiltering = false;
+const ATLAS_GROUP = "Atlas";
+// settings that mean nothing while the ATLAS model drives (greyed with a note when it is selected)
+const ATLAS_IGNORES = new Set(["auto_speed", "drive_profile", "speed_override_mps", "guide_speed_mps", "auto_gaze", "vision_mode"]);
 function buildTuning() {
   const root = $("tuning");
   root.innerHTML = "";
   for (const k of Object.keys(inputs)) delete inputs[k];
   const groups = {};
+  if (ATLAS_GROUP) groups[ATLAS_GROUP] = [];          // the ATLAS settings come first
   for (const p of params) {
     if (p.key === "manual_speed" || p.key === "auto_speed") continue;
     (groups[p.group] = groups[p.group] || []).push(p);
   }
   for (const [name, list] of Object.entries(groups)) {
+    if (!list.length) continue;
     const g = document.createElement("details");
     g.className = "tgroup";
     g.dataset.group = name;
@@ -156,7 +161,9 @@ function buildTuning() {
       row.className = "trow";
       row.dataset.key = p.key;
       row.dataset.search = `${p.label} ${p.key} ${p.hint || ""} ${name}`.toLowerCase();
-      const hint = p.hint ? `<p class="thint">${esc(p.hint)}</p>` : "";
+      const hint = (p.hint ? `<p class="thint">${esc(p.hint)}</p>` : "")
+        + (ATLAS_IGNORES.has(p.key) ? '<p class="thint atlas-note">Not used by ATLAS (classic models only).</p>' : "");
+      if (ATLAS_IGNORES.has(p.key)) row.classList.add("na-atlas");
       const reset = p.default === undefined ? "" :
         `<button class="treset" type="button" title="Back to the default: ${esc(fmtAny(p, p.default))}" aria-label="Reset ${esc(p.label)}">&#8634;</button>`;
       if (p.kind === "bool") {
@@ -269,8 +276,6 @@ function onState(m) {
   const camFailed = m.camera === "none" || (m.camera === "opencv" && !!m.camera_error);
   setPill("pCam", camFailed ? "bad" : "ok", m.camera === "none" ? "No camera" : camFailed ? "opencv (Pi camera failed)" : m.camera);
   $("pCam").title = m.camera_error || "";
-  $("pFps").textContent = `${m.fps.toFixed(0)} fps`;
-  $("pLat").textContent = `${m.latency} ms`;
   $("viewerBar").hidden = myId === null || m.driver === myId;
   updateStatus(m);
 
@@ -379,8 +384,20 @@ function setSt(id, text, state) {
   if (state !== undefined) el.dataset.state = state;
 }
 function modelLabel() {
-  const model = cfg.auto_model !== undefined ? cfg.auto_model : cfg.vision_mode === "simple" ? "pid" : "pursuit";
-  return cfg.auto_safety !== undefined ? `${model} s${cfg.auto_safety}` : model;
+  const model = cfg.auto_model !== undefined ? cfg.auto_model : "pursuit";
+  const s = cfg.auto_safety !== undefined ? ` · safety ${cfg.auto_safety}` : "";
+  if (model === "atlas") return `ATLAS${s}` + (cfg.atlas_max_speed !== undefined ? ` · top ${cfg.atlas_max_speed}%` : "");
+  if (cfg.vision_mode === "simple") return "simple PID (no model)";     // the PID drives: model and gaze unused
+  return model + s;
+}
+/* Vision health: few frames or a long delay make every autopilot react late (it was the hidden cause of bad runs). */
+const FPS_LOW = 8, LAT_HIGH = 150;
+let health = null;          // GET /api/health (simple.js polls it): CPU temperature, version
+function visionHealth(m) {
+  const v = m.vision || {};
+  const fps = typeof v.fps === "number" ? v.fps : m.fps, lat = typeof v.lat_ms === "number" ? v.lat_ms : m.latency;
+  return { fps, lat, proc: typeof v.proc_ms === "number" ? v.proc_ms : m.proc_ms,
+           bad: (typeof fps === "number" && fps < FPS_LOW) || (typeof lat === "number" && lat > LAT_HIGH) };
 }
 function updateStatus(m) {
   const mode = m.estop ? "stop" : !m.link ? "nolink" : m.mode === "auto" ? "auto" : "manual";
@@ -388,11 +405,20 @@ function updateStatus(m) {
   const auto = m.mode === "auto";
   setSt("stAuto", auto ? (AUTO_TEXT[m.auto_state] || m.auto_state) : m.line_ready ? "ready to start" : "off",
         auto ? (["search", "lost", "blocked"].includes(m.auto_state) ? "warn" : "ok") : m.line_ready ? "ready" : "");
-  setSt("stModel", modelLabel());
+  setSt("stModel", modelLabel(), cfg.auto_model !== "atlas" && cfg.vision_mode === "simple" ? "warn" : "");
+  const vh = visionHealth(m);
+  const temp = health && typeof health.cpu_temp_c === "number" ? health.cpu_temp_c : null, hot = temp !== null && temp >= 80;
+  setSt("stVision", typeof vh.fps === "number" ? `${vh.fps.toFixed(0)} fps · ${Math.round(vh.lat)} ms` + (hot ? ` · ${temp.toFixed(0)}°C` : "")
+    : "--", vh.bad || hot ? "warn" : "ok");
+  $("stVision").title = (hot ? `The Pi is hot (${temp.toFixed(0)} °C): it slows itself down. ` : "") + (vh.bad ? `Too slow for the autopilot (needs ${FPS_LOW}+ fps and under ${LAT_HIGH} ms): it will react late. `
+    + "Close other camera views / tabs, check the CPU temperature, lower the image size. " : "")
+    + `Camera processing: ${typeof vh.fps === "number" ? vh.fps.toFixed(1) : "--"} frames/s, ${vh.lat} ms from the picture to the decision`
+    + (typeof vh.proc === "number" ? ` (${vh.proc.toFixed(0)} ms of computing per frame)` : "") + "."
+    + (temp !== null ? ` CPU ${temp.toFixed(0)} °C.` : "");
   const vodo = m.vodo && typeof m.vodo.speed_mps === "number" ? m.vodo.speed_mps : null;
   setSt("stSpeed", `${Math.round(m.speed)}%` + (vodo !== null ? `  ${vodo.toFixed(2)} m/s` : ""));
   const lim = auto && m.plan && m.plan.limit ? String(m.plan.limit) : "--";
-  setSt("stLimit", lim, lim !== "--" && lim !== "cruise" ? "warn" : "");
+  setSt("stLimit", lim, lim !== "--" && lim !== "cruise" && lim !== "top speed" ? "warn" : "");
   $("stLimit").title = "What limits the autopilot speed right now" + (lim !== "--" ? `: ${lim}` : "");
   const ses = m.session || null;
   let rec = "off", recState = "";
@@ -797,6 +823,8 @@ window.G7 = {
   get params() { return params; },
   get myId() { return myId; },
   get view() { return view; },
+  get health() { return health; },
+  set health(h) { health = h; },
 };
 
 connect();

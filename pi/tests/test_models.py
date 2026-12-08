@@ -12,7 +12,7 @@ from car.controller import PathFollower
 from car.core import CarCore
 from car.hardware import NullHardware
 from car.linemap import LineMap, Odometry, to_frame
-from car.pilots import MODEL_NAMES, MODELS, ModelBank
+from car.pilots import CLASSIC_MODELS as MODEL_NAMES, MODELS, ModelBank   # (atlas: tests/test_atlas.py)
 from car.safety import TABLE, safety_profile
 from car.tracker import TrackResult
 

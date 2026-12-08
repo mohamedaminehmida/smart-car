@@ -17,16 +17,15 @@
   <div class="status" id="statusBar" aria-live="polite">
     <div class="st st-mode" id="stMode"><small>Mode</small><b>Manual</b></div>
     <div class="st" id="stAuto"><small>Autopilot</small><b>off</b></div>
-    <div class="st" id="stModel" title="Following model and safety / speed setting"><small>Model</small><b>--</b></div>
+    <div class="st" id="stModel" title="Driving brain (autopilot model) and its Safety setting"><small>Brain</small><b>--</b></div>
     <div class="st" id="stSpeed"><small>Speed</small><b class="num">0%</b></div>
     <div class="st" id="stLimit" title="What limits the autopilot speed right now"><small>Limited by</small><b>--</b></div>
+    <div class="st" id="stVision" title="Camera processing: frames per second and delay. Below 8 fps or above 150 ms the autopilot reacts late (the hidden cause of bad runs)."><small>Vision</small><b class="num">--</b></div>
     <div class="st st-rec" id="stRec" title="Autopilot session recording (see the Sessions card)"><small>Recording</small><b>auto</b></div>
   </div>
   <div class="pills">
     <span class="pill" id="pLink"><i></i><em>Offline</em></span>
     <span class="pill" id="pCam"><i></i><em>Camera</em></span>
-    <span class="pill mono" id="pFps">-- fps</span>
-    <span class="pill mono" id="pLat">-- ms</span>
     <span class="pill" id="pPad"><i></i><em>No gamepad</em></span>
   </div>
   <div class="spacer"></div>
@@ -52,20 +51,20 @@
       <div class="card-head">
         <h2>What the car sees</h2>
         <div class="tabs" id="viewTabs">
-          <button data-view="raw">Camera <kbd>1</kbd></button>
-          <button data-view="overlay" class="on">Tracking <kbd>2</kbd></button>
-          <button data-view="mask">Mask <kbd>3</kbd></button>
-          <button data-view="pipeline">Pipeline <kbd>4</kbd></button>
+          <button data-view="raw"><span class="vt">Camera</span> <kbd>1</kbd></button>
+          <button data-view="overlay" class="on"><span class="vt">Tracking</span> <kbd>2</kbd></button>
+          <button data-view="mask"><span class="vt">Mask</span> <kbd>3</kbd></button>
+          <button data-view="pipeline"><span class="vt">Pipeline</span> <kbd>4</kbd></button>
         </div>
-        <button class="learn toggle" id="btnMarks" aria-pressed="false" title="Show the distances D1 and D2 (from the calibration dialog) as orange lines on the camera view">D1 &middot; D2</button>
-        <button class="learn toggle" id="btnRings" aria-pressed="true" title="Show / hide the distance rings (25, 50, 75, 100 cm) on the camera views">Distances</button>
+        <button class="learn toggle x-expert" id="btnMarks" aria-pressed="false" title="Show the distances D1 and D2 (from the calibration dialog) as orange lines on the camera view">D1 &middot; D2</button>
+        <button class="learn toggle x-expert" id="btnRings" aria-pressed="true" title="Show / hide the distance rings (25, 50, 75, 100 cm) on the camera views">Distances</button>
         <button class="learn" id="btnCalibCam" title="Smart camera calibration: the car measures its own camera and head from a straight tape (about 30 s)">Calibrate camera</button>
         <!-- === [G] recalibrate after the camera was taken off and put back === -->
-        <button class="learn" id="btnRecal" title="The camera was taken off and put back (it is held by a pin): re-measure only how it sits on its bracket, in about 10 s">Recalibrate</button>
+        <button class="learn x-expert" id="btnRecal" title="The camera was taken off and put back (it is held by a pin): re-measure only how it sits on its bracket, in about 10 s">Recalibrate</button>
         <!-- === [C] self-test === -->
         <button class="learn" id="btnSelfTest" title="Check my setup: camera mode and field of view, light, blur, glare, the tape and its width, the calibration, the servo directions (and the motors, wheels off the ground)">Check my setup</button>
-        <button class="learn" id="btnLearn" title="Put the tape under the centre of the view, then press">Learn tape</button>
-        <button class="learn toggle" id="btnRec" aria-pressed="false" title="Record the raw camera to pi/recordings/ (training data for the tape detector: tools/tape_label.py)">&#9679; Rec</button>
+        <button class="learn x-expert" id="btnLearn" title="Put the tape under the centre of the view, then press">Learn tape</button>
+        <button class="learn toggle x-expert" id="btnRec" aria-pressed="false" title="Record the raw camera to pi/recordings/ (training data for the tape detector: tools/tape_label.py)">&#9679; Rec</button>
         <button class="icon" id="btnFull" title="Fullscreen (F)">&#x26F6;</button>
       </div>
       <div class="stage" id="stage">
@@ -156,10 +155,11 @@
       </div>
       <label class="slider"><span>Manual speed</span><output id="oManual">60%</output>
         <input type="range" id="sManual" min="10" max="100" step="1" data-key="manual_speed"></label>
-      <label class="slider"><span>Autopilot speed</span><output id="oAuto">35%</output>
+      <p class="atlas-note x-expert">ATLAS uses <b>Safety</b>, <b>Top speed</b> and <b>Slowest speed</b> (Simple settings, or Tuning &gt; Atlas). The greyed controls below apply to the classic models only.</p>
+      <label class="slider x-expert na-atlas"><span>Autopilot speed</span><output id="oAuto">35%</output>
         <input type="range" id="sAuto" min="10" max="100" step="1" data-key="auto_speed"></label>
       <!-- === [C1] autopilot controls (model selector, safety/speed knob) go here === -->
-      <div class="ap-ctrl" id="apCtrl">
+      <div class="ap-ctrl x-expert" id="apCtrl">
         <label class="ap-model" title="How the autopilot follows the line. All models share the same memory of the line and can be switched while driving.">
           <span>Following model</span>
           <select id="apModel" data-key="auto_model">
@@ -173,9 +173,10 @@
           <span>Safety / speed</span><output id="oSafety">50% safe</output>
           <input type="range" id="sSafety" min="0" max="100" step="1" value="50" aria-label="Safety (left) to speed (right)">
         </label>
+        <p class="pid-warn" id="apPidWarn" hidden></p>
         <div class="ap-scale"><span>Safe</span><span id="apCruise">cruise --</span><span>Fast</span></div>
         <!-- === [T] speed mode (guide / normal / race), effective top speed, override, tracking state === -->
-        <div class="tk-ctrl" id="tkCtrl">
+        <div class="tk-ctrl na-atlas" id="tkCtrl">
           <div class="tk-modes" role="group" aria-label="Speed mode" title="guide = walking pace for a person following the car, gentle starts and stops. normal = Autopilot speed with the Safety / speed knob. race = as fast as the bends, the braking distance and the camera allow.">
             <button type="button" data-mode="guide">Guide</button>
             <button type="button" data-mode="normal">Normal</button>
@@ -199,8 +200,63 @@
       </div>
     </div>
 
+
+    <!-- === Simple settings: driving brain, three knobs, driving styles, what the autopilot is doing (web/simple.js) === -->
+    <div class="card simple" id="simpleCard">
+      <div class="card-head"><h2>Settings</h2>
+        <label class="xswitch" title="Show every setting: Tuning, Test presets, model details, calibration tools. Remembered on this device.">
+          <input type="checkbox" id="expertToggle"><span class="sw" aria-hidden="true"></span><span>Expert settings</span></label>
+      </div>
+      <p class="sp-offline" id="spOffline" hidden>Not connected to the car: reconnecting&hellip;</p>
+      <div class="sp-doing" id="spDoing" aria-live="polite"><i aria-hidden="true"></i><span id="spDoingTxt">Waiting for the car&hellip;</span></div>
+      <div class="sp-brain" role="group" aria-label="Driving brain">
+        <span class="sp-lbl">Driving brain</span>
+        <div class="seg" id="spBrain">
+          <button type="button" data-brain="atlas" aria-pressed="false"><b>ATLAS</b><small>experimental</small></button>
+          <button type="button" data-brain="classic" aria-pressed="false"><b>Classic models</b><small>earlier autopilots</small></button>
+        </div>
+      </div>
+      <div class="sp-classic" id="spClassic" hidden>
+        <label class="sp-row"><span>Model</span><select id="spModel" aria-label="Classic following model"></select></label>
+        <p class="sp-cap" id="spModelDesc"></p>
+        <p class="pid-warn" id="spPidWarn" hidden></p>
+      </div>
+      <div class="sp-knob">
+        <div class="sp-knob-head"><span>Safety</span><output id="spSafetyOut">--</output></div>
+        <input type="range" id="spSafety" min="0" max="100" step="1" aria-label="Safety: careful (left) to bold (right)">
+        <div class="sp-scale"><span>Careful</span><span>Bold</span></div>
+        <p class="sp-cap">How cautious the autopilot is: braking distance, bend speed, how sure it must be of the line.</p>
+      </div>
+      <div class="sp-knob" id="spTopBox">
+        <div class="sp-knob-head"><span id="spTopLbl">Top speed</span><output id="spTopOut">--</output></div>
+        <input type="range" id="spTop" min="15" max="100" step="1" aria-label="Top speed">
+        <p class="sp-cap" id="spTopCap">The fastest it may go on a straight it knows well. Bends and doubt slow it down.</p>
+      </div>
+      <div class="sp-knob atlas-only" id="spMinBox">
+        <div class="sp-knob-head"><span>Slowest speed</span><output id="spMinOut">--</output></div>
+        <input type="range" id="spMin" min="12" max="60" step="1" aria-label="Slowest speed">
+        <p class="sp-cap">Below this the motors stall: if it would need to go slower, it stops briefly, looks, and goes on.</p>
+      </div>
+      <div class="sp-toggles atlas-only">
+        <label class="sp-row"><span>ATLAS moves the camera</span><input type="checkbox" id="spHead"></label>
+        <label class="sp-row"><span>Look up for obstacles / signs</span>
+          <select id="spLookUp" aria-label="Look up every"><option value="0">never</option><option value="5">every 5 s</option>
+            <option value="10">every 10 s</option><option value="20">every 20 s</option></select></label>
+      </div>
+      <div class="sp-toggles classic-only">
+        <div class="sp-row"><span>Speed mode</span>
+          <div class="seg small" id="spMode"><button type="button" data-mode="guide">Guide</button><button type="button" data-mode="normal">Normal</button><button type="button" data-mode="race">Race</button></div></div>
+        <label class="sp-row"><span>Autopilot moves the camera</span><input type="checkbox" id="spGaze"></label>
+      </div>
+      <div class="sp-styles atlas-only">
+        <div class="sp-styles-head"><span class="sp-lbl">Driving style</span><button type="button" class="sp-link" id="spBack" hidden>&#8634; Back to my settings</button></div>
+        <div class="sp-chips" id="spChips"><span class="sp-cap">Loading the driving styles&hellip;</span></div>
+        <p class="sp-cap" id="spStyleDesc"></p>
+      </div>
+    </div>
+
     <!-- === [U] test presets card (ready buttons with setting variants, test plans; web/presets.js) === -->
-    <div class="card presets" id="presetCard">
+    <div class="card presets x-expert" id="presetCard">
       <div class="card-head"><h2>Test presets</h2><span class="pr-tag" id="prTag">my settings</span></div>
       <div id="presetRoot"><p class="hint">Loading the presets&hellip;</p></div>
     </div>
@@ -211,7 +267,7 @@
           <button id="cCenter" title="C">Centre</button>
           <button id="cLine" title="L">Line view</button>
           <!-- === [G] auto view === -->
-          <button id="cAuto" title="Compute the best line view from the calibrated geometry (steepest view that still sees the stopping distance, no walls in the picture), save it as the Line view and go there">Auto view</button>
+          <button class="x-expert" id="cAuto" title="Compute the best line view from the calibrated geometry (steepest view that still sees the stopping distance, no walls in the picture), save it as the Line view and go there">Auto view</button>
         </div>
       </div>
       <div class="cam-body">
@@ -219,13 +275,14 @@
         <div class="cam-ctrl">
           <label class="slider"><span>Pan</span><output id="oPan">90&deg;</output><input type="range" id="sPan" min="0" max="180" step="1"></label>
           <label class="slider"><span>Tilt</span><output id="oTilt">90&deg;</output><input type="range" id="sTilt" min="0" max="180" step="1"></label>
-          <button class="wide-btn" id="cSetCenter" title="Use the current camera position as the centre">Set current as centre</button>
-          <button class="wide-btn" id="cSave">Save as Line view</button>
-          <p class="hint">Arrow keys or right stick move the camera. Move it until it looks straight ahead, press "Set current as centre", then aim it at the floor and save the line view.</p>
+          <button class="wide-btn x-expert" id="cSetCenter" title="Use the current camera position as the centre">Set current as centre</button>
+          <button class="wide-btn x-expert" id="cSave">Save as Line view</button>
+          <p class="hint x-expert">Arrow keys or right stick move the camera. Move it until it looks straight ahead, press "Set current as centre", then aim it at the floor and save the line view.</p>
           <!-- === [G] auto view explanation === -->
           <p class="hint" id="autoViewInfo" hidden></p>
           <!-- === [C2] active camera (gaze) controls go here === -->
-          <div class="trow gaze" id="gazeBox">
+          <div class="trow gaze x-expert na-atlas-box" id="gazeBox">
+            <p class="atlas-note">ATLAS moves the camera itself (Simple settings). This switch is for the classic models.</p>
             <label class="toggle" title="In autopilot the camera turns towards bends, looks closer (and the car slows down) when reflections clutter the picture, and looks left and right when the line is lost. A manual camera move pauses it for a few seconds. Settings: Tuning, Camera.">
               <span>Autopilot moves the camera</span><input type="checkbox" id="gazeToggle"></label>
             <div class="chips"><span class="chip" id="gazeState">off</span><span class="hint" id="gazeInfo" style="margin:0"></span></div>
@@ -271,9 +328,10 @@
       <div class="now" id="nowPlaying" hidden></div>
     </div>
 
-    <div class="card tune">
+    <div class="card tune x-expert">
       <details>
         <summary><h2>Tuning</h2><small id="tuneInfo">saved automatically</small></summary>
+        <p class="atlas-note">ATLAS reads only the <b>Atlas</b> group (first below), Safety, and the measured camera / car settings. Most other groups tune the classic models.</p>
         <div class="tune-tools">
           <input type="search" id="tuneSearch" placeholder="Find a setting (speed, tape, camera...)" aria-label="Find a setting">
           <label class="chk inline"><input type="checkbox" id="tuneChanged"> Changed only</label>
@@ -512,5 +570,6 @@
 <script src="autopilot.js"></script>
 <script src="presets.js"></script>
 <script src="maneuvers.js"></script>
+<script src="simple.js"></script>
 </body>
 </html>

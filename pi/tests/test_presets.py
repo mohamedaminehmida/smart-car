@@ -374,3 +374,19 @@ def test_every_preset_applies_cleanly(tmp_path):
         core.presets.restore()
         assert core.cfg.as_dict() == before, p["id"]
     assert core.presets.saved == {} and {q.key for q in PARAMS} == set(before)
+
+
+def test_atlas_driving_styles_only_use_the_atlas_settings():
+    """The Simple settings card's chips: ATLAS keys only, slowest <= top, never below 20 % (the motors stall)."""
+    presets, groups, errors = P.load_presets()
+    assert errors == [] and groups[0]["name"] == "ATLAS driving style"
+    styles = [p for p in presets if p["group"] == "ATLAS driving style"]
+    allowed = {"auto_model", "auto_safety", "atlas_max_speed", "atlas_min_speed", "atlas_head", "atlas_look_up_s",
+               "atlas_views"}
+    assert 5 <= len(styles) <= 6
+    for p in styles:
+        prm = p["params"]
+        assert set(prm) <= allowed and prm["auto_model"] == "atlas", p["id"]
+        assert 20 <= prm["atlas_min_speed"] <= prm["atlas_max_speed"], p["id"]
+    assert any(p["params"]["atlas_max_speed"] == 100 for p in styles)
+    assert any(p["params"]["atlas_head"] is False for p in styles)
