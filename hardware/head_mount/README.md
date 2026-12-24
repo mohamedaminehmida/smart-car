@@ -1,5 +1,7 @@
 # Raised camera head
 
+> **Earlier study.** The team then kept **option A** (sensor on the cradle). The final design is in [`../head_final/`](../head_final/README.md).
+
 A 3D-printed mast that raises the camera and the distance sensor of the car, in two versions, A and B. Design study of 18 November 2026: the parts are drawn and checked by computer. The figures marked as estimates below were not measured on the car.
 
 **Recommendation: option B, lens 18 cm above the floor** (mast `mast_lens180.stl`), printed in PETG (PLA is fine too).

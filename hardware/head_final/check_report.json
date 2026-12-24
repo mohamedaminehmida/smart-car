@@ -1,0 +1,153 @@
+{
+ "options": {
+  "A": {
+   "tilt_free_deg": [
+    -120,
+    110
+   ],
+   "free_pitch_deg": {
+    "150_standard": [
+     56,
+     [
+      "chassis"
+     ]
+    ],
+    "150_wide": [
+     44,
+     [
+      "chassis"
+     ]
+    ],
+    "180_standard": [
+     58,
+     [
+      "pan_yoke"
+     ]
+    ],
+    "180_wide": [
+     47,
+     [
+      "chassis"
+     ]
+    ],
+    "200_standard": [
+     58,
+     [
+      "pan_yoke"
+     ]
+    ],
+    "200_wide": [
+     49,
+     [
+      "chassis"
+     ]
+    ]
+   },
+   "software": {
+    "150": {
+     "cam_pan_arm_cm": 1.0,
+     "cam_lens_arm_cm": 1.19,
+     "cam_height_cm": 15.0,
+     "sonic_mount": "head",
+     "sonic_height_cm": 17.7,
+     "sonar_front_ahead_of_tilt_axis_cm": 1.96,
+     "sonar_above_optical_axis_cm": 2.7
+    },
+    "180": {
+     "cam_pan_arm_cm": 1.0,
+     "cam_lens_arm_cm": 1.19,
+     "cam_height_cm": 18.0,
+     "sonic_mount": "head",
+     "sonic_height_cm": 20.7,
+     "sonar_front_ahead_of_tilt_axis_cm": 1.96,
+     "sonar_above_optical_axis_cm": 2.7
+    },
+    "200": {
+     "cam_pan_arm_cm": 1.0,
+     "cam_lens_arm_cm": 1.19,
+     "cam_height_cm": 20.0,
+     "sonic_mount": "head",
+     "sonic_height_cm": 22.7,
+     "sonar_front_ahead_of_tilt_axis_cm": 1.96,
+     "sonar_above_optical_axis_cm": 2.7
+    }
+   }
+  },
+  "B": {
+   "tilt_free_deg": [
+    -120,
+    120
+   ],
+   "free_pitch_deg": {
+    "150_standard": [
+     50,
+     [
+      "sonar_bracket",
+      "sonar"
+     ]
+    ],
+    "150_wide": [
+     39,
+     [
+      "sonar"
+     ]
+    ],
+    "180_standard": [
+     50,
+     [
+      "sonar_bracket",
+      "sonar"
+     ]
+    ],
+    "180_wide": [
+     39,
+     [
+      "sonar"
+     ]
+    ],
+    "200_standard": [
+     50,
+     [
+      "sonar_bracket",
+      "sonar"
+     ]
+    ],
+    "200_wide": [
+     39,
+     [
+      "sonar"
+     ]
+    ]
+   },
+   "software": {
+    "150": {
+     "cam_pan_arm_cm": 1.0,
+     "cam_lens_arm_cm": 1.19,
+     "cam_height_cm": 15.0,
+     "sonic_mount": "pan",
+     "sonic_height_cm": 8.4,
+     "sonar_front_ahead_of_pan_axis_cm": 3.46,
+     "sonar_below_lens_cm": 6.6
+    },
+    "180": {
+     "cam_pan_arm_cm": 1.0,
+     "cam_lens_arm_cm": 1.19,
+     "cam_height_cm": 18.0,
+     "sonic_mount": "pan",
+     "sonic_height_cm": 11.4,
+     "sonar_front_ahead_of_pan_axis_cm": 3.46,
+     "sonar_below_lens_cm": 6.6
+    },
+    "200": {
+     "cam_pan_arm_cm": 1.0,
+     "cam_lens_arm_cm": 1.19,
+     "cam_height_cm": 20.0,
+     "sonic_mount": "pan",
+     "sonic_height_cm": 13.4,
+     "sonar_front_ahead_of_pan_axis_cm": 3.46,
+     "sonar_below_lens_cm": 6.6
+    }
+   }
+  }
+ }
+}

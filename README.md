@@ -29,7 +29,7 @@ The hard part is not turning. It is telling white tape from the reflection of a 
 |---|---|
 | <img src="docs/images/phone.webp" width="180" alt="The console on a phone"> | ![Calibration](docs/images/calibration.webp) |
 | **Comparing recorded runs** | **3D-printed head** |
-| ![Run reports](docs/images/report.webp) | ![Head for the camera and the ultrasonic sensor](hardware/head_mount/renders/assembly_B.png) |
+| ![Run reports](docs/images/report.webp) | ![Head for the camera and the ultrasonic sensor](hardware/head_final/head.png) |
 
 ## Run it
 
@@ -70,7 +70,7 @@ pi/car/       driving, line tracking, safety, simulation
 pi/web/       the console
 pi/tools/     calibration, training and run reports
 pi/tests/     automated tests
-hardware/     3D-printed head, with its STL files
+hardware/     3D-printed head: final design and earlier study
 scripts/      installation on the Raspberry Pi
 docs/         full manual and pictures
 ```
@@ -78,7 +78,8 @@ docs/         full manual and pictures
 | Document | |
 |---|---|
 | [Manual](docs/GUIDE.md) | Installation, calibration, driving, autopilot models, safety |
-| [Printed head](hardware/head_mount/README.md) | Parts, printing and assembly |
+| [Printed head](hardware/head_final/README.md) | Final design: drawings, CAD and files to print |
+| [Head study](hardware/head_mount/README.md) | The two options compared before the choice |
 | [Tools](pi/tools/README.md) | Labelling, training and replaying runs |
 
 ## Who did what
