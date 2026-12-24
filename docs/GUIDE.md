@@ -5,7 +5,7 @@ Drive it by hand, or switch on the **autopilot** and let it follow a white tape 
 in real time, exactly what the camera sees and how the image is processed.
 
 Built on the [Freenove Three-wheeled Smart Car Kit](https://github.com/Freenove/Freenove_Three-wheeled_Smart_Car_Kit_for_Raspberry_Pi).
-The original Freenove code is kept untouched in `Server/`, `Client/` and `mjpg-streamer/`; everything new lives in [`pi/`](../pi).
+Freenove's own code is not copied here: see their repository. Everything we wrote lives in [`pi/`](../pi).
 
 ## Features
 
@@ -80,8 +80,8 @@ The **Path planner** card shows all of it live: the line ahead, the look-ahead c
 On the Pi (Raspberry Pi OS Bookworm), stop Freenove's own server first so only one program owns the I2C shield and the camera:
 
 ```bash
-git clone https://github.com/mohamedaminehmida/Projet-S5-G7.git
-cd Projet-S5-G7
+git clone https://github.com/mohamedaminehmida/smart-car.git
+cd smart-car
 bash scripts/setup_pi.sh        # once: apt packages, I2C, virtualenv
 bash scripts/run.sh             # start the console
 ```
@@ -682,7 +682,6 @@ pi/
   tests/               pytest: tracker, closed-loop steering, holes, corners, obstacles, learning, sound
 scripts/               Pi setup, run, HTTPS certificate, optional systemd unit
 docs/                  extra documentation
-Server/ Client/ ...    original Freenove kit code, unchanged
 ```
 
 ## Development on a PC
@@ -786,4 +785,4 @@ as are the later additions: tracing along the tape and jumping holes, the traina
 and the speed plan / corner handling in `PathFollower`. His package also contains arrow, person and parallax modules that are not used yet.
 
 Hardware layer and register map derived from Freenove's kit (CC BY-NC-SA 3.0). This project is shared under the same licence:
-see [NOTICE.md](../NOTICE.md). The original Freenove README is in [docs/Freenove_Readme.md](Freenove_Readme.md).
+see [NOTICE.md](../NOTICE.md).

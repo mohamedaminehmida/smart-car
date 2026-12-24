@@ -7,8 +7,8 @@ After=network.target
 
 [Service]
 User=pi
-WorkingDirectory=/home/pi/Projet-S5-G7/pi
-ExecStart=/home/pi/Projet-S5-G7/pi/.venv/bin/python server.py
+WorkingDirectory=/home/pi/smart-car/pi
+ExecStart=/home/pi/smart-car/pi/.venv/bin/python server.py
 Restart=on-failure
 
 [Install]
